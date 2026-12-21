@@ -78,6 +78,7 @@ import { createTeamModeController } from "./src/team-mode.mjs"
 import { startWechatLogin, openBrowser } from "./src/wx-login.mjs"
 import { inviteCandidates, ownerTag, rememberInviteCodes } from "./src/invite-store.mjs"
 import { createOnboardingCache } from "./src/onboarding-cache.mjs"
+import { configureUsageRequestLog, usageRequestLogPath, usageRequestStats } from "./src/usage-request-log.mjs"
 
 const API_URL = `${INTEGRATION_BASE}/api/v1`
 
@@ -107,6 +108,17 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       // 没有日志通道就算了
     }
   }
+
+  // 请求计数只在真 Magpie（有 app.log）或显式配置了日志路径时开启；
+  // 单元测试用 client:{} 不会写真实用户目录。
+  const requestLogEnabled =
+    typeof client?.app?.log === "function" || Boolean(String(process.env.LOOMY_USAGE_REQUEST_LOG ?? "").trim())
+  configureUsageRequestLog({
+    enabled: requestLogEnabled,
+    logger: (entry) => {
+      log(`积分查询 +1：${entry.label}（${entry.path}）· 累计 ${entry.total} 次 · 今日 ${entry.dayTotal} 次`)
+    },
+  })
 
   // ── 官方客户端登录态（自动续期来源）────────────────────────────────
   // 官方 Loomy 客户端把 {"phone","maskedPhone","session","userid","loggedInAt"}
@@ -663,4 +675,6 @@ export const _internal = {
   claimDailyQuota,
   fetchBalances,
   fetchOnboarding,
+  usageRequestLogPath,
+  usageRequestStats,
 }

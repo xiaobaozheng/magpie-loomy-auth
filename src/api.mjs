@@ -9,6 +9,7 @@
 
 import { _pure } from "./pure.mjs"
 import { secrets, traceId } from "./crypto.mjs"
+import { recordUsageRequest } from "./usage-request-log.mjs"
 import {
   APP_ID,
   AUTH_ERROR_CODES,
@@ -58,6 +59,10 @@ export async function tokenRequest(method, pathAndQuery, session, body, what, fe
   let payload
   if (body !== undefined) headers["Content-Type"] = "application/json"
   if (body !== undefined) payload = JSON.stringify(body)
+
+  // 在 fetch 之前计数：网络失败/超时也已经发给了上游，风控同样会算一次。
+  // 缓存命中不会走到这里；写端点由 queryKindFor() 过滤掉。
+  recordUsageRequest({ method, pathAndQuery, what })
 
   let res
   try {

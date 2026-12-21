@@ -10,7 +10,7 @@
 | session / 签名密钥**永不**出现在日志、错误消息、响应头 | `src/hardening.mjs` 的 `redact()`，`chat.mjs`/`api.mjs` 的所有错误路径都过它 | `node --test tests/security.test.mjs` 里「错误消息不许带 session」用例 |
 | 凭据只在 `getAuth()` 作用域内读，不跨账号 | `index.mjs` 每个钩子各取一次 `getAuth()` | 代码审查 + `getAuth` 无全局缓存 |
 | 伪造 refresh_token 一律禁止 | `auth.refresh()` 恒 `undefined` | 过期就报 `signIn: "expired"`，不假装能续 |
-| 凭据不落盘到插件目录 | 插件不写盘（除 magpie 自己的凭据库） | `grep -rn "writeFile" src/` 应为空 |
+| 凭据不落盘到插件目录 | 插件只写邀请码库和请求计数日志，均不含 session/token | `grep -rn "writeFile\|appendFile" src/` 只出现在 `invite-store.mjs` / `usage-request-log.mjs` |
 
 ## 2. 网络：只连两个官方域
 
@@ -35,7 +35,14 @@
 `src/invite-store.mjs` 会写一个小 JSON：**只有邀请码 + 归属指纹**（session 的 sha256 前 12 位），
 **没有 session**。指纹只用于「别自己邀请自己」，不可逆推凭据。
 目录：`%APPDATA%\magpie-plugin-loomy-auth\invites.json`，可用 `LOOMY_INVITE_STORE` 覆盖。
-判据：`grep -n "writeFileSync" src/` 只应出现在这个模块里。
+
+### 3.2 积分查询请求日志
+
+`src/usage-request-log.mjs` 会写 `usage-requests.jsonl` 和 `usage-request-stats.json`：
+只记录请求时间、方法、路径、类型、累计数，**不含 session / token / 手机号**。
+目录与邀请码库相同，可用 `LOOMY_USAGE_REQUEST_LOG` / `LOOMY_USAGE_REQUEST_STATS` 覆盖。
+
+判据：`grep -rn "writeFileSync\|appendFileSync" src/` 只应出现在上述两个模块里。
 
 ## 4. 请求形状最小化
 

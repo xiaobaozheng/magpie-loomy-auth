@@ -76,6 +76,19 @@ magpie plugin list            # 应看到 loomy (讯飞 Loomy (native))
   新号从库里挑一个不属于自己、且本号还没兑换过的码自动兑换；
 - 库文件损坏或目录不可写时静默跳过，不影响使用。
 
+## 积分查询请求日志
+
+插件会在真正向 Loomy 发出积分相关查询时记一条日志，用来核对请求量、排查风控：
+
+- Windows：`%APPDATA%\magpie-plugin-loomy-auth\usage-requests.jsonl`
+- 其它平台：`~/.config/magpie-plugin-loomy-auth/usage-requests.jsonl`
+- 同目录的 `usage-request-stats.json` 保存累计总数、按类型和按天统计
+- Magpie 日志里也会出现：`积分查询 +1：个人积分余额（/api/v1/points/balance）· 累计 N 次 · 今日 M 次`
+
+只统计实际发出的 GET 查询（余额、流水每页、团队余额、团队身份、新手任务、邀请状态/邀请码）；
+缓存命中不算，写端点、模型目录和聊天请求不算。日志不含 session / token。
+可用 `LOOMY_USAGE_REQUEST_LOG` 覆盖 JSONL 路径。
+
 ## 额度
 
 今日池 / 永久池 / 团队池按 magpie 的路由语义上报（见 `docs/internals.md`）。
