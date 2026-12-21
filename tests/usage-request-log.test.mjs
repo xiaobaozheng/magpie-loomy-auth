@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -9,6 +9,7 @@ import {
   queryKindFor,
   recordUsageRequest,
   setUsageRequestLogEnabled,
+  usageRequestCounts,
   usageRequestLogPath,
   usageRequestStats,
   usageRequestWindow,
@@ -81,11 +82,12 @@ test("累计计数、分项、按天/小时与 JSONL 都会落盘，且不包含
   assert.deepEqual(paths.messages, ["+1 个人积分余额 1", "+1 积分流水 2", "+1 积分流水 3"])
   assert.deepEqual(usageRequestWindow(now), {
     name: "积分查询请求",
-    used: 0,
+    used: null,
     aside: true,
-    display: "今日 3 次 · 本小时 3 次",
+    display: "今日 3 次 · 本小时 3 次 · 累计 3 次",
     unit: "次",
   })
+  assert.deepEqual(usageRequestCounts(now), { enabled: true, today: 3, hour: 3, total: 3 })
 })
 
 test("按北京小时分别统计，跨小时不会串数", () => {
@@ -100,7 +102,8 @@ test("按北京小时分别统计，跨小时不会串数", () => {
   assert.equal(stats.byDay["2026-12-21"], 3)
   assert.equal(stats.byHour["2026-12-21T11"], 1)
   assert.equal(stats.byHour["2026-12-21T12"], 2)
-  assert.equal(usageRequestWindow(hour12).display, "今日 3 次 · 本小时 2 次")
+  assert.equal(usageRequestWindow(hour12).display, "今日 3 次 · 本小时 2 次 · 累计 3 次")
+  assert.deepEqual(usageRequestCounts(hour12), { enabled: true, today: 3, hour: 2, total: 3 })
 })
 
 test("关闭日志后不写盘、不计数、不显示，重新开启从历史恢复", () => {
@@ -118,9 +121,29 @@ test("关闭日志后不写盘、不计数、不显示，重新开启从历史�
 
   assert.equal(setUsageRequestLogEnabled(true), true)
   assert.equal(usageRequestStats().total, 1, "重新开启应从磁盘恢复历史累计")
-  assert.equal(usageRequestWindow(now).display, "今日 1 次 · 本小时 1 次")
+  assert.equal(usageRequestWindow(now).display, "今日 1 次 · 本小时 1 次 · 累计 1 次")
   recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/user/identity", now })
   assert.equal(usageRequestStats().total, 2)
+})
+
+test("stats 里的字符串计数不会造成字符串拼接", () => {
+  const paths = tempPaths()
+  writeFileSync(paths.statsPath, JSON.stringify({
+    version: 1,
+    total: 7,
+    byKind: { balance: "3" },
+    byDay: { "2026-12-21": "5" },
+    byHour: { "2026-12-21T11": "2" },
+  }))
+  configureUsageRequestLog({ enabled: true, ...paths })
+  const now = new Date("2026-12-21T03:00:00.000Z").getTime()
+  assert.deepEqual(usageRequestCounts(now), { enabled: true, today: 0, hour: 0, total: 7 })
+  recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/points/balance", now })
+  const stats = JSON.parse(readFileSync(paths.statsPath, "utf8"))
+  assert.equal(stats.byKind.balance, 1)
+  assert.equal(stats.byDay["2026-12-21"], 1)
+  assert.equal(stats.byHour["2026-12-21T11"], 1)
+  assert.equal(stats.total, 8)
 })
 
 test("重启后从 stats 文件恢复累计数", () => {

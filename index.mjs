@@ -81,6 +81,7 @@ import { createOnboardingCache } from "./src/onboarding-cache.mjs"
 import {
   configureUsageRequestLog,
   setUsageRequestLogEnabled,
+  usageRequestCounts,
   usageRequestLogPath,
   usageRequestStats,
   usageRequestWindow,
@@ -107,18 +108,6 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     placement: "accounts",
     immediate: true,
   }
-  const USAGE_REQUEST_LOG_OPTION = {
-    key: "usage_request_log",
-    label: "积分查询日志",
-    offLabel: "关",
-    onLabel: "开",
-    labels: { en: "Points request log", "zh-TW": "積分查詢日誌", ja: "ポイント照会ログ", de: "Punkteabfrage-Protokoll" },
-    offLabels: { en: "Off", "zh-TW": "關", ja: "オフ", de: "Aus" },
-    onLabels: { en: "On", "zh-TW": "開", ja: "オン", de: "An" },
-    default: true,
-    placement: "accounts",
-    immediate: true,
-  }
   const log = (message, level = "info") => {
     try {
       client?.app?.log?.({ service: "loomy", level, message })
@@ -135,6 +124,41 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     !magpie?.option || magpie.option(PROVIDER, "usage_request_log") !== false
   const syncUsageRequestLog = () =>
     setUsageRequestLogEnabled(requestLogAvailable && usageRequestLogWanted())
+  // 每次 Magpie 重新拉取 provider 列表都会调用 options getter；这里读内存计数，
+  // 不访问网络，所以设置面板打开时就能在开关下面看到具体次数。
+  const usageRequestLogOption = () => {
+    const counts = usageRequestCounts()
+    const enabled = usageRequestLogWanted()
+    const words = enabled
+      ? {
+          zh: `今日 ${counts.today} 次 · 本小时 ${counts.hour} 次 · 累计 ${counts.total} 次 · 只统计发往 Loomy 的积分查询`,
+          "zh-TW": `今日 ${counts.today} 次 · 本小時 ${counts.hour} 次 · 累計 ${counts.total} 次 · 只統計發往 Loomy 的積分查詢`,
+          en: `Today ${counts.today} · this hour ${counts.hour} · total ${counts.total} · counts only points queries sent to Loomy`,
+          ja: `今日 ${counts.today} 回 · この時間 ${counts.hour} 回 · 累計 ${counts.total} 回 · Loomy へのポイント照会のみ`,
+          de: `Heute ${counts.today} · diese Stunde ${counts.hour} · gesamt ${counts.total} · zählt nur Punkteabfragen an Loomy`,
+        }
+      : {
+          zh: `已关闭 · 今日已记录 ${counts.today} 次 · 累计 ${counts.total} 次`,
+          "zh-TW": `已關閉 · 今日已記錄 ${counts.today} 次 · 累計 ${counts.total} 次`,
+          en: `Off · ${counts.today} recorded today · ${counts.total} total`,
+          ja: `オフ · 本日 ${counts.today} 回記録 · 累計 ${counts.total} 回`,
+          de: `Aus · heute ${counts.today} erfasst · gesamt ${counts.total}`,
+        }
+    return {
+      key: "usage_request_log",
+      label: "积分查询日志",
+      offLabel: "关",
+      onLabel: "开",
+      labels: { en: "Points request log", "zh-TW": "積分查詢日誌", ja: "ポイント照会ログ", de: "Punkteabfrage-Protokoll" },
+      offLabels: { en: "Off", "zh-TW": "關", ja: "オフ", de: "Aus" },
+      onLabels: { en: "On", "zh-TW": "開", ja: "オン", de: "An" },
+      description: words.zh,
+      descriptions: words,
+      default: true,
+      placement: "accounts",
+      immediate: true,
+    }
+  }
   configureUsageRequestLog({
     enabled: requestLogAvailable && usageRequestLogWanted(),
     logger: (entry) => {
@@ -359,7 +383,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       maxConcurrency: 2,
       get options() {
         return magpie?.option
-          ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION, USAGE_REQUEST_LOG_OPTION]
+          ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION, usageRequestLogOption()]
           : []
       },
       // Loomy 没有续期接口；这个值只影响 magpie 何时「尝试」续期，

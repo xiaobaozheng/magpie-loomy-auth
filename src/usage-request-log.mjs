@@ -86,6 +86,21 @@ function beijingHour(ms) {
   return new Date(ms + 8 * 3600_000).toISOString().slice(0, 13)
 }
 
+// 计数只接受有限的非负数；手工改坏 stats 文件时退回 0，避免字符串拼接。
+function countsOf(source) {
+  const out = {}
+  if (!source || typeof source !== "object" || Array.isArray(source)) return out
+  for (const [key, value] of Object.entries(source)) {
+    if (Number.isFinite(value)) out[key] = Math.max(0, Math.floor(value))
+  }
+  return out
+}
+
+function countAt(source, key) {
+  const value = source?.[key]
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
+}
+
 function loadStats(path) {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8"))
@@ -94,9 +109,9 @@ function loadStats(path) {
       ...emptyStats(),
       ...parsed,
       total: Math.max(0, Math.floor(parsed.total)),
-      byKind: parsed.byKind && typeof parsed.byKind === "object" ? parsed.byKind : {},
-      byDay: parsed.byDay && typeof parsed.byDay === "object" ? parsed.byDay : {},
-      byHour: parsed.byHour && typeof parsed.byHour === "object" ? parsed.byHour : {},
+      byKind: countsOf(parsed.byKind),
+      byDay: countsOf(parsed.byDay),
+      byHour: countsOf(parsed.byHour),
     }
   } catch {
     return emptyStats()
@@ -137,7 +152,8 @@ export function configureUsageRequestLog({
     logPath,
     statsPath,
     logger: typeof logger === "function" ? logger : null,
-    stats: enabled === true ? loadStats(statsPath) : emptyStats(),
+    // 即使当前关闭也读一次历史，设置面板才能显示「此前累计」而不是 0。
+    stats: loadStats(statsPath),
   }
   return state.enabled
 }
@@ -230,21 +246,34 @@ export function usageRequestStats() {
 }
 
 /**
+ * 当前统计快照，供设置项说明和只读窗口使用。
+ * 只读内存，不访问网络，也不会触发任何 Loomy 请求。
+ */
+export function usageRequestCounts(now = Date.now()) {
+  const day = beijingDay(now)
+  const hour = beijingHour(now)
+  return {
+    enabled: state.enabled,
+    today: countAt(state.stats.byDay, day),
+    hour: countAt(state.stats.byHour, hour),
+    total: Math.max(0, Math.floor(Number(state.stats.total) || 0)),
+  }
+}
+
+/**
  * 给 Magpie 的只读窗口：展示今日 / 本小时实际发出的积分查询数。
  *
- * `aside: true` 必须保留：这是诊断信息，不是额度，不能参与账号路由排序。
+ * `used: null` + `aside: true`：Magpie 会把这一行当纯文本（不画 0% 额度环），
+ * 也不参与账号路由排序。
  */
 export function usageRequestWindow(now = Date.now()) {
   if (!state.enabled) return undefined
-  const day = beijingDay(now)
-  const hour = beijingHour(now)
-  const dayTotal = Math.max(0, Math.floor(Number(state.stats.byDay[day]) || 0))
-  const hourTotal = Math.max(0, Math.floor(Number(state.stats.byHour[hour]) || 0))
+  const counts = usageRequestCounts(now)
   return {
     name: "积分查询请求",
-    used: 0,
+    used: null,
     aside: true,
-    display: `今日 ${dayTotal} 次 · 本小时 ${hourTotal} 次`,
+    display: `今日 ${counts.today} 次 · 本小时 ${counts.hour} 次 · 累计 ${counts.total} 次`,
     unit: "次",
   }
 }

@@ -83,8 +83,9 @@ magpie plugin list            # 应看到 loomy (讯飞 Loomy (native))
 - Windows：`%APPDATA%\magpie-plugin-loomy-auth\usage-requests.jsonl`
 - 其它平台：`~/.config/magpie-plugin-loomy-auth/usage-requests.jsonl`
 - 同目录的 `usage-request-stats.json` 保存累计总数、按类型、按天和按小时统计
-- 账号设置里有 `积分查询日志` 开关（默认开）；打开时卡片会显示一条只读统计
-  `积分查询请求：今日 N 次 · 本小时 M 次`，不会被计入额度或参与路由
+- 账号设置里有 `积分查询日志` 开关（默认开）；开关下方直接显示
+  `今日 N 次 · 本小时 M 次 · 累计 T 次`，卡片上也会显示一条只读统计
+  `积分查询请求：今日 N 次 · 本小时 M 次 · 累计 T 次`，不会被计入额度或参与路由
 - Magpie 日志里也会出现：`积分查询 +1：个人积分余额（/api/v1/points/balance）· 累计 N 次 · 今日 M 次 · 本小时 K 次`
 
 只统计实际发出的 GET 查询（余额、流水每页、团队余额、团队身份、新手任务、邀请状态/邀请码）；

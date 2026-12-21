@@ -97,6 +97,8 @@ test("积分查询日志开关会出现在设置里，usage 窗口只展示、�
   const option = plugin.auth.options.find((item) => item.key === "usage_request_log")
   assert.equal(option?.default, true)
   assert.equal(option?.placement, "accounts")
+  assert.match(option?.description ?? "", /^今日 \d+ 次 · 本小时 \d+ 次 · 累计 \d+ 次 · 只统计发往 Loomy 的积分查询$/)
+  assert.match(option?.descriptions?.en ?? "", /^Today \d+ · this hour \d+ · total \d+ · counts only points queries sent to Loomy$/)
 
   const fetcher = stubFetch([
     ["/points/balance", () => json({ code: "000000", data: { balance: 5000, dailyBalance: 5000, availableBalance: 5000 } })],
@@ -108,8 +110,10 @@ test("积分查询日志开关会出现在设置里，usage 窗口只展示、�
   )
   const window = first.windows.find((item) => item.name === "积分查询请求")
   assert.equal(window?.aside, true, "统计窗口不能参与路由")
-  assert.equal(window?.used, 0)
-  assert.match(window?.display ?? "", /^今日 [1-9]\d* 次 · 本小时 \d+ 次$/)
+  assert.equal(window?.used, null, "纯文本行，不能画成 0% 额度环")
+  assert.match(window?.display ?? "", /^今日 [1-9]\d* 次 · 本小时 \d+ 次 · 累计 [1-9]\d* 次$/)
+  const afterOn = plugin.auth.options.find((item) => item.key === "usage_request_log")
+  assert.match(afterOn?.description ?? "", /^今日 [1-9]\d* 次 · 本小时 \d+ 次 · 累计 [1-9]\d* 次/)
 
   selected.usage_request_log = false
   const second = await plugin.auth.usage(
@@ -117,6 +121,8 @@ test("积分查询日志开关会出现在设置里，usage 窗口只展示、�
     { id: "loomy" },
   )
   assert.equal(second.windows.some((item) => item.name === "积分查询请求"), false)
+  const afterOff = plugin.auth.options.find((item) => item.key === "usage_request_log")
+  assert.match(afterOff?.description ?? "", /^已关闭 · 今日已记录 [1-9]\d* 次 · 累计 [1-9]\d* 次$/)
 })
 
 test("三种纯网络登录方式都在（微信扫码 / 短信 / 粘贴，均不读本机客户端）", async () => {

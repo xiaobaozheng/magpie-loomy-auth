@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.5 — 2026-12-21
+
+**改进：积分查询次数直接显示在开关和账号卡片上**
+
+- `积分查询日志` 开关下方直接显示 `今日 N 次 · 本小时 M 次 · 累计 T 次`（关闭时显示 `已关闭 · 今日已记录 N 次 · 累计 T 次`），Magpie 重新拉取 provider 列表时刷新。
+- 卡片上的 `积分查询请求` 改为纯文本行（`used: null`），不再画成 0% 额度环，直接显示今日/本小时/累计次数；仍是 `aside: true`，不参与路由。
+- stats 文件中的按天/按小时/按类型计数会校验为有限数字，手工改坏时不会出现字符串拼接。
+
 ## 0.5.8-fork.4 — 2026-12-21
 
 **新增：积分查询请求的今日/本小时统计与日志开关**
