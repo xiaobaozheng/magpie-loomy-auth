@@ -124,11 +124,24 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     !magpie?.option || magpie.option(PROVIDER, "usage_request_log") !== false
   const syncUsageRequestLog = () =>
     setUsageRequestLogEnabled(requestLogAvailable && usageRequestLogWanted())
+  // ⚠ 不能在 options getter 里直接调 magpie.option：宿主的 optionValue 会经
+  // optionValues → optionsOf(auth) 再读一次 options，形成无限递归（实测
+  // 「provider.models: Maximum call stack size exceeded」）。用重入标记挡住
+  // 内层那次读取，只让最外层拿宿主的真实开关值。
+  let readingUsageRequestLogOption = false
   // 每次 Magpie 重新拉取 provider 列表都会调用 options getter；这里读内存计数，
   // 不访问网络，所以设置面板打开时就能在开关下面看到具体次数。
   const usageRequestLogOption = () => {
     const counts = usageRequestCounts()
-    const enabled = usageRequestLogWanted()
+    let enabled = counts.enabled
+    if (!readingUsageRequestLogOption && magpie?.option) {
+      readingUsageRequestLogOption = true
+      try {
+        enabled = usageRequestLogWanted()
+      } finally {
+        readingUsageRequestLogOption = false
+      }
+    }
     const words = enabled
       ? {
           zh: `今日 ${counts.today} 次 · 本小时 ${counts.hour} 次 · 累计 ${counts.total} 次 · 只统计发往 Loomy 的积分查询`,

@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.6 — 2026-12-21
+
+**修复：读取开关说明时触发递归栈溢出**
+
+- `auth.options` getter 不再直接调用 `magpie.option`（宿主会经 `optionValue → optionValues → optionsOf` 再读选项，形成无限递归）；用重入标记只取最外层真实开关值，消除 `provider.models: Maximum call stack size exceeded`。
+- 新增回归测试：模拟宿主 `optionValue → optionsOf → options` 调用链。
+
 ## 0.5.8-fork.5 — 2026-12-21
 
 **改进：积分查询次数直接显示在开关和账号卡片上**

@@ -125,6 +125,19 @@ test("积分查询日志开关会出现在设置里，usage 窗口只展示、�
   assert.match(afterOff?.description ?? "", /^已关闭 · 今日已记录 [1-9]\d* 次 · 累计 [1-9]\d* 次$/)
 })
 
+test("选项说明读取宿主开关时不会递归（optionValue → optionsOf → options）", async () => {
+  let plugin
+  const magpie = {
+    option: (_provider, key) => {
+      if (!plugin) return false
+      return plugin.auth.options.some((item) => item.key === key && item.default === true)
+    },
+  }
+  plugin = await LoomyAuthPlugin({ client: {}, magpie })
+  const option = plugin.auth.options.find((item) => item.key === "usage_request_log")
+  assert.match(option?.description ?? "", /^今日 \d+ 次 · 本小时 \d+ 次 · 累计 \d+ 次/)
+})
+
 test("三种纯网络登录方式都在（微信扫码 / 短信 / 粘贴，均不读本机客户端）", async () => {
   const plugin = await LoomyAuthPlugin({ client: {} })
   assert.equal(plugin.auth.methods.length, 4)
