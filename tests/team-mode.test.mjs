@@ -8,7 +8,11 @@ const json = (data) => new Response(JSON.stringify({ code: "000000", data }))
 function setup({ current = "team-example", teams = [{ teamId: "team-example", status: "active" }] } = {}) {
   let selected, failPost = false, ignorePost = false
   const calls = []
-  const controller = createTeamModeController({ readOption: () => selected ?? controller.options()[0]?.default })
+  // 既有用例逐次调用 sync 断言网络行为，TTL 关闭；专门的 TTL 用例单独注入时钟。
+  const controller = createTeamModeController({
+    readOption: () => selected ?? controller.options()[0]?.default,
+    syncTtlMs: 0,
+  })
   const fetcher = async (url, init) => {
     const path = new URL(url).pathname
     calls.push({ path, method: init.method, body: init.body })
@@ -143,6 +147,61 @@ test("多账号隔离团队目标", async () => {
   s.selected = true
   await s.controller.sync(credential("two"), s.fetcher) // 只有账号二被拨到团队
   assert.equal(s.current, "other")
+})
+
+test("开关未变化时 TTL 内不再打 identity，到期后重新同步", async () => {
+  let now = 1_000_000
+  let selected = true
+  const calls = []
+  const controller = createTeamModeController({
+    readOption: () => selected,
+    now: () => now,
+    syncTtlMs: 10 * 60_000,
+  })
+  const fetcher = async (url) => {
+    const path = new URL(url).pathname
+    calls.push(path)
+    return json({ currentTeamId: "team-example", teams: [{ teamId: "team-example", status: "active" }] })
+  }
+  const cred = credential()
+
+  await controller.sync(cred, fetcher)
+  assert.equal(calls.length, 1, "首次观察必须联网")
+
+  await controller.sync(cred, fetcher)
+  assert.equal(calls.length, 1, "TTL 内开关未变 => 跳过")
+
+  now += 10 * 60_000
+  await controller.sync(cred, fetcher)
+  assert.equal(calls.length, 2, "TTL 到期重新同步")
+})
+
+test("用户拨动开关时不受 TTL 限制，立刻联网下发", async () => {
+  let now = 1_000_000
+  let selected = true
+  let current = "team-example"
+  const calls = []
+  const controller = createTeamModeController({
+    readOption: () => selected,
+    now: () => now,
+    syncTtlMs: 60 * 60_000,
+  })
+  const fetcher = async (url, init) => {
+    const path = new URL(url).pathname
+    calls.push(`${init.method} ${path}`)
+    if (path.endsWith("/identity")) {
+      return json({ currentTeamId: current, teams: [{ teamId: "team-example", status: "active" }] })
+    }
+    current = JSON.parse(init.body).teamId ?? ""
+    return json({})
+  }
+  const cred = credential()
+
+  await controller.sync(cred, fetcher)
+  selected = false
+  assert.equal(await controller.sync(cred, fetcher), true)
+  assert.equal(current, "")
+  assert.equal(calls.filter((c) => c.startsWith("POST")).length, 1)
 })
 test("旧宿主隐藏设置（无 magpie → options 为空）", async () => {
   const p = await LoomyAuthPlugin({})

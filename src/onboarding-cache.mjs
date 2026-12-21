@@ -2,11 +2,13 @@
 //
 // 它是一次性奖励、只做 aside 展示、不参与路由：
 //   - 成功结果按 ONBOARDING_TTL_MS 缓存（60 分钟）；
+//   - 窗口为 null（任务已全部领完）按 ONBOARDING_DONE_TTL_MS 缓存（6 小时）：
+//     终态不会自己变回去，没必要每小时重查；
 //   - 失败只按 ONBOARDING_FAIL_TTL_MS 缓存（5 分钟），并保留上一次成功值，
 //     一次网络抖动不许让这一格消失一小时；
 //   - 同一 session 的并发调用共享同一个 in-flight Promise，不重复打端点。
 
-import { ONBOARDING_TTL_MS, ONBOARDING_FAIL_TTL_MS } from "./constants.mjs"
+import { ONBOARDING_TTL_MS, ONBOARDING_DONE_TTL_MS, ONBOARDING_FAIL_TTL_MS } from "./constants.mjs"
 
 export function createOnboardingCache({ fetchWindow, now = () => Date.now() } = {}) {
   const cache = new Map() // session -> { at, value, failed }
@@ -22,7 +24,9 @@ export function createOnboardingCache({ fetchWindow, now = () => Date.now() } = 
   const windowFor = (credential) => {
     const key = credential.session
     const hit = cache.get(key)
-    const ttl = hit?.failed ? ONBOARDING_FAIL_TTL_MS : ONBOARDING_TTL_MS
+    const ttl = hit?.failed
+      ? ONBOARDING_FAIL_TTL_MS
+      : hit?.value === null ? ONBOARDING_DONE_TTL_MS : ONBOARDING_TTL_MS
     if (hit && now() - hit.at < ttl) return Promise.resolve(hit.value)
     const inflight = pending.get(key)
     if (inflight) return inflight

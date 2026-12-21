@@ -2,7 +2,11 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 
 import { createOnboardingCache } from "../src/onboarding-cache.mjs"
-import { ONBOARDING_TTL_MS, ONBOARDING_FAIL_TTL_MS } from "../src/constants.mjs"
+import {
+  ONBOARDING_TTL_MS,
+  ONBOARDING_DONE_TTL_MS,
+  ONBOARDING_FAIL_TTL_MS,
+} from "../src/constants.mjs"
 
 const cred = (session) => ({ session })
 const win = { name: "新手任务", aside: true, display: "还剩 9500 积分可领" }
@@ -113,6 +117,44 @@ test("不同 session 各自缓存", async () => {
   await cache.windowFor(cred("S-b"))
   await cache.windowFor(cred("S-a"))
   assert.equal(calls, 2)
+})
+
+test("窗口为 null（任务已全部领完）按 6 小时终态缓存", async () => {
+  let now = 0
+  let calls = 0
+  const cache = createOnboardingCache({
+    now: () => now,
+    fetchWindow: async () => (++calls, null),
+  })
+  const c = cred("S-onboarding-done")
+
+  assert.equal(await cache.windowFor(c), null)
+  now += ONBOARDING_DONE_TTL_MS - 1
+  assert.equal(await cache.windowFor(c), null)
+  assert.equal(calls, 1, "终态内不重查")
+
+  now += 1
+  assert.equal(await cache.windowFor(c), null)
+  assert.equal(calls, 2, "终态到期后才重查")
+})
+
+test("失败得到的 null 仍只缓存 5 分钟，不套用终态长 TTL", async () => {
+  let now = 0
+  let calls = 0
+  const cache = createOnboardingCache({
+    now: () => now,
+    fetchWindow: async () => {
+      calls++
+      if (calls === 1) throw new Error("network")
+      return null
+    },
+  })
+  const c = cred("S-onboarding-fail-null")
+
+  assert.equal(await cache.windowFor(c), null)
+  now += ONBOARDING_FAIL_TTL_MS
+  assert.equal(await cache.windowFor(c), null)
+  assert.equal(calls, 2, "失败 5 分钟后重试（随后拿到真正的终态）")
 })
 
 test("forget 后立刻重查，且旧的在途请求不再回写缓存", async () => {

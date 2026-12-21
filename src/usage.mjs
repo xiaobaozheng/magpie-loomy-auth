@@ -26,7 +26,13 @@
 // 不能把一次网络抖动缓存 60 秒、让界面 60 秒都显示「查询失败」。
 
 import { _pure } from "./pure.mjs"
-import { USAGE_CACHE_TTL_MS, USAGE_FAIL_TTL_MS, USAGE_LEAD_POINTS } from "./constants.mjs"
+import {
+  USAGE_CACHE_TTL_MS,
+  USAGE_CACHE_TTL_LONG_MS,
+  USAGE_CACHE_LONG_TTL_MIN_POINTS,
+  USAGE_FAIL_TTL_MS,
+  USAGE_LEAD_POINTS,
+} from "./constants.mjs"
 import { fetchBalances, fetchDailyLedger } from "./api.mjs"
 import { readTeamUsage, clearPersonalIdentityCache } from "./team.mjs"
 
@@ -34,39 +40,88 @@ const { beijingCycleDate, balanceLine, windowsOf } = _pure
 
 const cache = new Map() // session -> { at, value }
 const cacheSeq = new Map() // session -> 最近一次冷读序号
+const pending = new Map() // session -> 正在进行的冷读 Promise
 let cacheGeneration = 0
+
+/**
+ * 读不出「今日剩余」时返回 undefined（调用方退回短 TTL）。
+ *
+ * 个人模式只看「今日积分」这一条：永久池不参与耗尽闸，用它算剩余会让
+ * 每日额度已空的号看起来还很富裕。
+ */
+function dailyRemaining(value) {
+  if (!value || value.error) return undefined
+  if (value._team) {
+    const balance = Number.isFinite(value._team.balance) ? value._team.balance : undefined
+    const remaining = Number.isFinite(value._team.remaining) ? value._team.remaining : undefined
+    if (remaining === undefined) return balance
+    if (balance === undefined) return remaining
+    return Math.min(remaining, balance)
+  }
+  const windows = Array.isArray(value.windows) ? value.windows : []
+  const today = windows.find((w) => w?.name === "今日积分")
+  if (!today) return undefined
+  if (Number.isFinite(today.limit) && Number.isFinite(today.amount)) return today.limit - today.amount
+  return undefined
+}
+
+/** 一条缓存值该保鲜多久：失败 5 秒；剩余充足 10 分钟；其余 60 秒。 */
+export function usageCacheTtlMs(value) {
+  if (value?.error) return USAGE_FAIL_TTL_MS
+  const remaining = dailyRemaining(value)
+  return remaining !== undefined && remaining > USAGE_CACHE_LONG_TTL_MIN_POINTS
+    ? USAGE_CACHE_TTL_LONG_MS
+    : USAGE_CACHE_TTL_MS
+}
 
 /**
  * 读一个账号的额度，返回 magpie 的 usage 结果。
  *
  * @param credential credentialOf() 的结果
  * @param now epoch 毫秒（注入以便测试）
+ * @param maxAgeMs 可选的缓存上限（聊天前的额度闸传 60 秒，禁止用长 TTL）
  */
-export async function readUsage(credential, { now = Date.now(), fetcher = fetch } = {}) {
+export async function readUsage(credential, { now = Date.now(), fetcher = fetch, maxAgeMs } = {}) {
   const key = credential.session
   const hit = cache.get(key)
-  const ttl = hit?.value?.error ? USAGE_FAIL_TTL_MS : USAGE_CACHE_TTL_MS
-  if (hit && beijingCycleDate(hit.at) === beijingCycleDate(now) && now - hit.at < ttl) {
-    return hit.value
+  if (hit && beijingCycleDate(hit.at) === beijingCycleDate(now)) {
+    const ttl = maxAgeMs === undefined
+      ? usageCacheTtlMs(hit.value)
+      : Math.min(usageCacheTtlMs(hit.value), maxAgeMs)
+    if (now - hit.at < ttl) return hit.value
   }
+
+  // 同一 session 的并发冷读共享同一个请求：tray 轮询与聊天请求同时命中
+  // 过期缓存时，不再各打一整套端点。
+  const inflight = pending.get(key)
+  if (inflight) return inflight
 
   const generation = cacheGeneration
   const requestSeq = (cacheSeq.get(key) ?? 0) + 1
   cacheSeq.set(key, requestSeq)
-  let value
-  try {
-    value = await compute(credential, now, fetcher)
-  } catch (error) {
-    value = {
-      error: String(error?.message ?? error).slice(0, 300),
-      windows: [],
-      ...(error?.signIn === "expired" ? { signIn: "expired" } : {}),
+  const run = (async () => {
+    let value
+    try {
+      value = await compute(credential, now, fetcher)
+    } catch (error) {
+      value = {
+        error: String(error?.message ?? error).slice(0, 300),
+        windows: [],
+        ...(error?.signIn === "expired" ? { signIn: "expired" } : {}),
+      }
     }
+    // clearUsageCache() 之后，旧请求既不许回写，也不许被新的调用方复用。
+    if (generation === cacheGeneration && cacheSeq.get(key) === requestSeq) {
+      cache.set(key, { at: now, value })
+    }
+    return value
+  })()
+  pending.set(key, run)
+  try {
+    return await run
+  } finally {
+    if (pending.get(key) === run) pending.delete(key)
   }
-  if (generation === cacheGeneration && cacheSeq.get(key) === requestSeq) {
-    cache.set(key, { at: now, value })
-  }
-  return value
 }
 
 async function compute(credential, now, fetcher) {
@@ -174,6 +229,7 @@ export function clearUsageCache() {
   cacheGeneration += 1
   cache.clear()
   cacheSeq.clear()
+  pending.clear()
   clearPersonalIdentityCache()
 }
 

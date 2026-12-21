@@ -1,13 +1,14 @@
 // 布尔值仅是宿主的存储形式；用户选择的是个人 / 团队。
 import { createHash } from "node:crypto"
 import { fetchTeamContext, setCurrentTeam } from "./api.mjs"
+import { TEAM_SYNC_TTL_MS } from "./constants.mjs"
 
 const currentId = (data) => typeof data?.currentTeamId === "string" ? data.currentTeamId.trim() : ""
 const joined = (data) => Array.isArray(data?.teams)
   ? data.teams.filter(t => t?.status === "active" && typeof t.teamId === "string" && t.teamId.trim())
   : []
 
-export function createTeamModeController({ readOption }) {
+export function createTeamModeController({ readOption, now = Date.now, syncTtlMs = TEAM_SYNC_TTL_MS }) {
   const accounts = new Map(), inFlight = new Map()
   function options() {
     const account = [...accounts.values()].find(a => a.teams.length)
@@ -22,6 +23,16 @@ export function createTeamModeController({ readOption }) {
   }
   async function apply(credential, key, fetcher) {
     const previous = accounts.get(key)
+    // 宿主每次拉模型都会调 sync()；开关没拨动时没必要每 10 分钟就打一次
+    // /user/identity。先读本地开关（零请求），再决定要不要联网。
+    const optionNow = previous ? readOption() === true : undefined
+    if (
+      previous
+      && previous.optionOn === optionNow
+      && previous.syncedAt !== undefined
+      && now() - previous.syncedAt < syncTtlMs
+    ) return false
+
     const data = await fetchTeamContext(credential.session, fetcher)
     const teams = joined(data), current = currentId(data)
     const target = teams.find(t => t.teamId === current)?.teamId
@@ -29,7 +40,7 @@ export function createTeamModeController({ readOption }) {
       ?? teams[0]?.teamId
     let changed = !!previous && previous.current !== current
     if (!teams.length) {
-      accounts.set(key, { teams, current, target, optionOn: !!current })
+      accounts.set(key, { teams, current, target, optionOn: !!current, syncedAt: now() })
       return changed
     }
     // ⚠ 第一次观察只记录、绝不下发切换。
@@ -39,21 +50,22 @@ export function createTeamModeController({ readOption }) {
     // GET identity → POST current-team {} → GET identity）。
     // 首次只把「开关 = 服务端当前身份」记下来，和 `options()` 里 default 的定义保持一致；
     // 之后只有在宿主读数与上次记录不同（= 用户真的拨了开关）时才写服务端。
+    // 再读一次：查询期间用户可能已经拨了开关，按最新读数下发。
     const optionOn = previous ? readOption() === true : !!current
     if (!previous || previous.optionOn === optionOn) {
-      accounts.set(key, { teams, current, target, optionOn })
+      accounts.set(key, { teams, current, target, optionOn, syncedAt: now() })
       return changed
     }
     const desired = optionOn ? target : ""
     if (current === desired) {
-      accounts.set(key, { teams, current, target, optionOn })
+      accounts.set(key, { teams, current, target, optionOn, syncedAt: now() })
       return changed
     }
     await setCurrentTeam(credential.session, desired, fetcher)
     const verified = await fetchTeamContext(credential.session, fetcher)
     // 失败时不落 optionOn：宿主读数仍是新值，下一次 sync 会重试。
     if (currentId(verified) !== desired) throw new Error("积分账户切换未生效，请重试")
-    accounts.set(key, { teams: joined(verified), current: desired, target, optionOn })
+    accounts.set(key, { teams: joined(verified), current: desired, target, optionOn, syncedAt: now() })
     return true
   }
   return {

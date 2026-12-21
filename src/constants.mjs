@@ -40,12 +40,36 @@ export const ONBOARDING_FAIL_TTL_MS = 5 * 60_000
  * 额度进程内缓存（成功）。
  *
  * ⚠ 这个 TTL 同时也是**请求热路径上的额度闸**（chat 前读同一份缓存判耗尽），
- *   所以不能长：耗尽后最多再漏 60 秒的请求。
+ *   所以聊天路径固定用它，不允许被下面的长 TTL 放宽：耗尽后最多再漏 60 秒。
  * ⚠ 成功与失败分别存：失败短 TTL，否则一次网络抖动会让界面 60 秒都显示
  *   「查询失败」，用户重试也没用。
  */
 export const USAGE_CACHE_TTL_MS = 60_000
 export const USAGE_FAIL_TTL_MS = 5_000
+
+/**
+ * 额度缓存的「长 TTL」：只用于**展示轮询**路径，且仅当今天还剩很多分时才启用。
+ *
+ * 宿主大约每 60 秒拉一次 usage；60 秒 TTL 和轮询周期严丝合缝，等于每分钟
+ * 都真打一次 `/points/balance`（实测日志中位数 63.4 秒一次）。剩余充足时
+ * 把展示读数放宽到 10 分钟，一天能省掉绝大部分轮询请求；剩余低于阈值就
+ * 退回 60 秒，保证临近耗尽时判定依然及时。
+ *
+ * ⚠ 聊天前的额度闸不走这条路径（见 index.mjs 的 `maxAgeMs`）。
+ */
+export const USAGE_CACHE_TTL_LONG_MS = 10 * 60_000
+
+/** 今日剩余高于这个值才允许用长 TTL；读不出「今日剩余」一律退回 60 秒。 */
+export const USAGE_CACHE_LONG_TTL_MIN_POINTS = 1000
+
+/** 新手任务已全部领完（窗口为 null）的缓存时长：一次性奖励不会自己「没领」。 */
+export const ONBOARDING_DONE_TTL_MS = 6 * 3600_000
+
+/**
+ * 团队身份的本地同步窗口：开关没有变化时，宿主每次拉模型不再白打一次 identity。
+ * 官方客户端里切团队最多滞后这个时间才被插件发现。
+ */
+export const TEAM_SYNC_TTL_MS = 10 * 60_000
 
 /**
  * 已确认处于个人模式的身份缓存（fork 本地优化）。

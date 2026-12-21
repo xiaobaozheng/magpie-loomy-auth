@@ -69,6 +69,7 @@ import {
   PROVIDER_NAME,
   SESSION_TTL_MS,
   INTEGRATION_BASE,
+  USAGE_CACHE_TTL_MS,
 } from "./src/constants.mjs"
 import { claimDailyQuota, loginBySmsCode, fetchBalances, sendSmsCode, fetchOnboarding, claimAllTasks, bindInviteCode, fetchActivation, fetchInviteCodes } from "./src/api.mjs"
 import { staticModels, liveModels } from "./src/models.mjs"
@@ -77,6 +78,7 @@ import { chatFetch } from "./src/chat.mjs"
 import { createTeamModeController } from "./src/team-mode.mjs"
 import { startWechatLogin, openBrowser } from "./src/wx-login.mjs"
 import { inviteCandidates, ownerTag, rememberInviteCodes } from "./src/invite-store.mjs"
+import { loadRewardAttempts, rememberRewardAttempt } from "./src/reward-store.mjs"
 import { createOnboardingCache } from "./src/onboarding-cache.mjs"
 import {
   configureUsageRequestLog,
@@ -295,8 +297,12 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
   // ⚠ **不是签到**：没有 auth.checkin 钩子，卡上不会出现签到入口。
   // 触发点是 usage 刷新（magpie 为了算额度 / 做路由一定会调），按账号 12h 节流，
   // 后台 fire-and-forget —— 绝不 await、绝不抛错、绝不影响 usage 的返回值。
-  const rewardClaimAt = new Map()
+  // 跨宿主重启的「上次尝试」表：只存账号指纹 + 时间戳，不存 session。
+  const rewardAttempts = loadRewardAttempts()
+  const rewardClaiming = new Set()
   const REWARD_CLAIM_TTL_MS = 12 * 60 * 60_000
+  // 失败（网络抖动 / 上游 5xx）只退避 30 分钟，别把一次抖动锁一整天。
+  const REWARD_RETRY_TTL_MS = 30 * 60_000
 
   const collectInviteCandidates = async (excludeSession) => inviteCandidates(excludeSession)
 
@@ -327,6 +333,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
 
   // 真去领：新手任务（幂等）+ 邀请码（幂等，每号一次）。全部 best-effort。
   const claimOneTimeRewards = async (session) => {
+    let ok = true
     try {
       const state = await fetchOnboarding(session)
       const { claimed } = await claimAllTasks(session, state.tasks)
@@ -337,6 +344,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         log(`自动领取：新手任务 ${claimed.length} 项(+${gained} 分)`)
       }
     } catch (e) {
+      ok = false
       log(`新手任务领取跳过：${e?.message ?? e}`, 'warn')
     }
     try {
@@ -349,8 +357,10 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         }
       }
     } catch (e) {
+      ok = false
       log(`邀请码兑换跳过：${e?.message ?? e}`, 'warn')
     }
+    return ok
   }
 
   // 触发入口：只在真 magpie 里跑（有 client.auth.set）；测试用 client:{} 天然不触发，
@@ -359,12 +369,26 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     if (typeof client?.auth?.set !== 'function') return
     const session = credential?.session
     if (!session) return
-    const last = rewardClaimAt.get(session) ?? 0
-    if (Date.now() - last < REWARD_CLAIM_TTL_MS) return
-    rewardClaimAt.set(session, Date.now())
+    const owner = ownerTag(session)
+    const last = rewardAttempts[owner]
+    if (last) {
+      const ttl = last.ok ? REWARD_CLAIM_TTL_MS : REWARD_RETRY_TTL_MS
+      if (Date.now() - last.at < ttl) return
+    }
+    if (rewardClaiming.has(owner)) return
+    rewardClaiming.add(owner)
+    const done = (ok) => {
+      const row = { at: Date.now(), ok }
+      rewardAttempts[owner] = row
+      rememberRewardAttempt(owner, row)
+    }
     Promise.resolve()
       .then(() => claimOneTimeRewards(session))
-      .catch((e) => log(`自动领取异常：${e?.message ?? e}`, 'warn'))
+      .then(done, (e) => {
+        done(false)
+        log(`自动领取异常：${e?.message ?? e}`, 'warn')
+      })
+      .finally(() => rewardClaiming.delete(owner))
   }
   const remember = async (provider, auth, patch) => {
     if (!patch) return
@@ -596,7 +620,9 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
             const fresh = await getAuth()
             let current = _pure.credentialOf(fresh) ?? credential
             try { current = await ensureSession(current, provider?.id ?? PROVIDER) } catch {}
-            const usageValue = await readUsage(current).catch(() => undefined)
+            // 额度闸固定 60 秒新鲜度：长 TTL 只给展示轮询用，避免临近耗尽时
+            // 用 10 分钟前的读数放行、静默烧掉永久积分。
+            const usageValue = await readUsage(current, { maxAgeMs: USAGE_CACHE_TTL_MS }).catch(() => undefined)
             const call = (credential) => chatFetch({
               input,
               init,

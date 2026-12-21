@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.7 — 2026-12-21
+
+**优化：把发往 Loomy 的积分查询请求压下来**
+
+- 额度展示缓存按今日剩余自适应：剩余 >1000 分时 10 分钟查一次，临近耗尽仍 60 秒；聊天前的额度闸固定 60 秒，不放松耗尽判定。
+- `readUsage` 增加同 session 在途去重：宿主轮询与聊天请求同时命中过期缓存时只打一套端点。
+- `teamMode.sync` 增加 10 分钟同步窗口：开关没拨动时，宿主每次拉模型不再白打一次 `/user/identity`；拨动开关立即联网。
+- 一次性奖励的节流时间落盘到 `rewards.json`（只存账号指纹 + 时间戳 + 成败，不存 session），宿主重启不再重放领取请求；失败退避 30 分钟。
+- 新手任务窗口为 `null`（已全部领完）时按 6 小时终态缓存；失败仍只缓存 5 分钟。
+
 ## 0.5.8-fork.6 — 2026-12-21
 
 **修复：读取开关说明时触发递归栈溢出**

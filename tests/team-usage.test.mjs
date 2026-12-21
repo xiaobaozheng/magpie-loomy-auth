@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { LoomyAuthPlugin } from "../index.mjs"
 import { readUsage, publicUsage, quotaToRemember, exhausted, clearUsageCache } from "../src/usage.mjs"
 import { chatFetch } from "../src/chat.mjs"
-import { PERSONAL_IDENTITY_TTL_MS } from "../src/constants.mjs"
+import { PERSONAL_IDENTITY_TTL_MS, USAGE_CACHE_TTL_LONG_MS } from "../src/constants.mjs"
 
 const NOW = Date.parse("2026-11-23T10:00:00+08:00")
 const TODAY = "2026-11-23"
@@ -236,7 +236,7 @@ test("身份网络失败只缓存 5 秒，恢复后重新查团队，不静默�
   assert.equal(calls.length, 3)
 })
 
-test("成功缓存有界，过期后跟随服务端切换为个人模式", async () => {
+test("剩余充足用长 TTL，到期后跟随服务端切换为个人模式", async () => {
   let inTeam = true
   const { fetcher, calls } = stub({ "/api/v1/user/identity": () => json(inTeam ? identity : { currentTeamId: "" }) })
   const cred = credential()
@@ -244,7 +244,9 @@ test("成功缓存有界，过期后跟随服务端切换为个人模式", async
   inTeam = false
   assert.equal((await readUsage(cred, { now: NOW + 1000, fetcher })).plan, "团队 · 示例团队")
   assert.equal(calls.length, 2)
-  const personal = await readUsage(cred, { now: NOW + 60001, fetcher })
+  assert.equal((await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS - 1, fetcher })).plan, "团队 · 示例团队")
+  assert.equal(calls.length, 2, "团队每日剩余 36800，10 分钟内不重查")
+  const personal = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS, fetcher })
   assert.equal(personal.plan, "个人")
   assert.equal(personal.balance, "0 积分")
 })
@@ -412,7 +414,7 @@ test("清缓存后在途的个人身份与 usage 结果都不回写，下一次�
   ])
 })
 
-test("同一 session 并发身份乱序：较早的个人结果不覆盖较新的团队结果", async () => {
+test("同一 session 并发乱序：较早的个人结果不覆盖较新的团队结果", async () => {
   let resolveFirstIdentity
   let identityCalls = 0
   const { fetcher, calls } = stub({
@@ -432,15 +434,17 @@ test("同一 session 并发身份乱序：较早的个人结果不覆盖较新�
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(calls.length, 1)
 
-  const second = await readUsage(cred, { now: NOW, fetcher })
+  // 清缓存让第二次冷读绕过在途请求，模拟「更新的一轮先完成」。
+  clearUsageCache()
+  const second = await readUsage(cred, { now: NOW + 1000, fetcher })
   assert.equal(second.plan, "团队 · 示例团队")
   resolveFirstIdentity(json({ currentTeamId: "" }))
   assert.equal((await first).plan, "个人")
 
-  const cached = await readUsage(cred, { now: NOW + 1000, fetcher })
+  const cached = await readUsage(cred, { now: NOW + 2000, fetcher })
   assert.equal(cached.plan, "团队 · 示例团队")
   assert.equal(calls.length, 4)
-  const expired = await readUsage(cred, { now: NOW + 60_001, fetcher })
+  const expired = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS + 2000, fetcher })
   assert.equal(expired.plan, "团队 · 示例团队")
   assert.deepEqual(calls.slice(4).map((c) => c.path), [
     "/api/v1/user/identity",
