@@ -6,13 +6,13 @@ import { _pure } from "./pure.mjs"
 import { PERSONAL_IDENTITY_TTL_MS } from "./constants.mjs"
 
 const { beijingCycleDate, beijingResetAt } = _pure
-const personalIdentityUntil = new Map()
+const personalIdentity = new Map() // session -> { seq, until? }
 let personalIdentityGeneration = 0
 
 /** 清掉已知个人模式缓存（切账号 / 清 usage 缓存时用）。 */
 export function clearPersonalIdentityCache() {
   personalIdentityGeneration += 1
-  personalIdentityUntil.clear()
+  personalIdentity.clear()
 }
 
 /** 缺字段不是 0；尤其不能把 null / 空串当成「团队已耗尽」。 */
@@ -29,21 +29,24 @@ function dailyTextWindow(display) {
 /** 返回 null 才表示服务端当前处于个人模式；查询失败交给 usage 如实报错。 */
 export async function readTeamUsage(credential, now, fetcher) {
   const session = credential.session
-  const personalUntil = personalIdentityUntil.get(session)
-  if (personalUntil !== undefined) {
-    if (now < personalUntil) return null
-    personalIdentityUntil.delete(session)
-  }
+  const cached = personalIdentity.get(session)
+  if (cached?.until !== undefined && now < cached.until) return null
   const generation = personalIdentityGeneration
+  const requestSeq = (cached?.seq ?? 0) + 1
+  personalIdentity.set(session, { seq: requestSeq })
   const state = await fetchTeamIdentityState(session, fetcher)
-  const identity = state.kind === "team" ? state.identity : null
   if (generation === personalIdentityGeneration) {
-    if (state.kind === "personal") {
-      personalIdentityUntil.set(session, now + PERSONAL_IDENTITY_TTL_MS)
+    const current = personalIdentity.get(session)
+    if (state.kind === "team") {
+      // 任一团队读数都清掉已知个人状态；旧请求的团队结果宁可多查一次
+      if (current?.until !== undefined) current.until = undefined
+    } else if (state.kind === "personal" && current?.seq === requestSeq) {
+      // 只有最新发起的身份请求才能把「个人」写长缓存
+      personalIdentity.set(session, { seq: requestSeq, until: now + PERSONAL_IDENTITY_TTL_MS })
       return null
     }
-    if (state.kind === "team") personalIdentityUntil.delete(session)
   }
+  const identity = state.kind === "team" ? state.identity : null
   if (!identity) return null
   const data = await fetchTeamBalances(session, fetcher)
   // 两次 GET 之间用户可能在客户端切了团队，不把另一团队的余额贴到旧名字上。

@@ -33,6 +33,8 @@ import { readTeamUsage, clearPersonalIdentityCache } from "./team.mjs"
 const { beijingCycleDate, balanceLine, windowsOf } = _pure
 
 const cache = new Map() // session -> { at, value }
+const cacheSeq = new Map() // session -> 最近一次冷读序号
+let cacheGeneration = 0
 
 /**
  * 读一个账号的额度，返回 magpie 的 usage 结果。
@@ -48,6 +50,9 @@ export async function readUsage(credential, { now = Date.now(), fetcher = fetch 
     return hit.value
   }
 
+  const generation = cacheGeneration
+  const requestSeq = (cacheSeq.get(key) ?? 0) + 1
+  cacheSeq.set(key, requestSeq)
   let value
   try {
     value = await compute(credential, now, fetcher)
@@ -58,7 +63,9 @@ export async function readUsage(credential, { now = Date.now(), fetcher = fetch 
       ...(error?.signIn === "expired" ? { signIn: "expired" } : {}),
     }
   }
-  cache.set(key, { at: now, value })
+  if (generation === cacheGeneration && cacheSeq.get(key) === requestSeq) {
+    cache.set(key, { at: now, value })
+  }
   return value
 }
 
@@ -164,7 +171,9 @@ export function exhausted(value) {
 }
 
 export function clearUsageCache() {
+  cacheGeneration += 1
   cache.clear()
+  cacheSeq.clear()
   clearPersonalIdentityCache()
 }
 
