@@ -39,7 +39,8 @@
 ### 3.2 积分查询请求日志
 
 `src/usage-request-log.mjs` 会写 `usage-requests.jsonl` 和 `usage-request-stats.json`：
-只记录请求时间、方法、路径、类型、累计数，**不含 session / token / 手机号**。
+只记录请求时间、方法、路径、类型、按天/按小时累计数，**不含 session / token / 手机号**。
+账号设置里的 `积分查询日志` 开关可随时停止写入，并隐藏卡片上的只读统计窗口。
 目录与邀请码库相同，可用 `LOOMY_USAGE_REQUEST_LOG` / `LOOMY_USAGE_REQUEST_STATS` 覆盖。
 
 判据：`grep -rn "writeFileSync\|appendFileSync" src/` 只应出现在上述两个模块里。

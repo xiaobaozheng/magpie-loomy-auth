@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.4 — 2026-12-21
+
+**新增：积分查询请求的今日/本小时统计与日志开关**
+
+- 卡片新增只读 `积分查询请求` 窗口，显示北京时间今日和本小时实际发往 Loomy 的积分查询次数；`aside: true`，不参与账号路由。
+- 账号设置新增 `积分查询日志` 开关（默认开），关闭后停止写 JSONL/stats 并隐藏统计窗口，重新开启会恢复历史累计。
+- stats 文件新增 `byHour`，JSONL 每条增加 `hour` / `hourTotal`；日志消息同步显示本小时次数。
+- 统计完全在本地聚合，不新增任何 Loomy 请求；判据：`node --test tests/usage-request-log.test.mjs tests/mount.test.mjs`。
+
 ## 0.5.7 — 2026-12-15
 
 **修复：会话被误判过期 / 上游偶发繁忙即冻号 / 多 Agent 突发撞限流**
