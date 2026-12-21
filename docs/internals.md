@@ -127,9 +127,10 @@ esourcespp.asar`（231,192,778 字节） |
 | 经 magpie `loomy/deepseek-v4-flash-1017` | 2.2–3.4 秒 |
 | 经 magpie `group/deepseek-v4.1-flash-1017` | 3.0 秒 |
 
-插件的热路径开销只有两次缓存查询（额度 60s–10min / 目录 10min），不发额外请求。
-额度缓存按今日剩余自适应：剩余 >1000 分时展示轮询用 10 分钟，否则退回 60 秒；
-聊天前的额度闸通过 `maxAgeMs` 固定 60 秒，不会吃到长 TTL。
+插件的热路径开销只有两次缓存查询（额度 60s–30min / 目录 10min），不发额外请求。
+额度缓存按今日剩余分三档：>1000 分展示轮询 30 分钟、100–1000 分 5 分钟、≤100 分 60 秒。
+聊天前的额度闸不走展示 TTL，而是按同一份剩余量分档（`src/usage.mjs` 的 `gateMaxAgeMs`）：
+>1000 分容忍 10 分钟、100–1000 分容忍 5 分钟、≤100 分则 `maxAgeMs = 0` 现查。
 
 ## 7. 自动邀请：从「扫本机」改成「自己攒」
 
@@ -144,9 +145,9 @@ esourcespp.asar`（231,192,778 字节） |
 | 写入时机 | 每次登录 / 选码时查到自己的码就记一条（按 code 去重，最多 200 条，90 天过期） |
 | 读取时机 | `collectInviteCandidates()`：排除 `owner` 等于自己的那条（不能自己邀请自己） |
 | 失败策略 | 读不到 / 写不进 / 文件损坏 ⇒ 当空库，登录流程不受影响 |
-| 兜底 | `FALLBACK_INVITE_CODES`（默认 J2QC44 / V5Y8JE，即当前两个 `active` 码）；空库时补在后面，自攒码优先；同码以库里状态为准；`LOOMY_INVITE_CODE` 可整组覆盖 |
+| 兜底 | `FALLBACK_INVITE_CODES` **默认空**（0.5.8-fork.8 起删掉了内置社区码）；只绑自己库里攒到的码，自攒码优先；同码以库里状态为准；`LOOMY_INVITE_CODE` 可整组覆盖 |
 | 为什么只放 active | `pickInviteCode()` 只看 `status` 与 `usedCount/maxUses`；把 `exhausted` 的码放进来会被挑中，然后绑定失败白跑一次请求（实测 `E4DPT6` / `FDW3CU` / `AJCH2R` 三个都已是 exhausted） |
-| 兜底的寿命 | **每张码只能用 1~2 次**（实测 `maxUses` 分布 2/1/2/1/1），用完变 `exhausted` 就废了。所以兜底码是「第一次装时有得用」，不是长期方案 —— 用尽后要换表（或设 `LOOMY_INVITE_CODE`） |
+| 兜底的寿命 | 邀请码每张只能用 1~2 次，用完变 `exhausted` 就废了。所以不再内置长表：让用户显式用 `LOOMY_INVITE_CODE` 指定自己的码，或依赖本机登录过的其它号自动攒库 |
 
 判据：`node --test tests/invite-store.test.mjs`（去重、排除自己、损坏降级、过期、指纹稳定）。
 

@@ -3,6 +3,17 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.8 — 2026-12-22
+
+**优化：把一次性奖励改成手动开关，并进一步压降查询请求**
+
+- 新增 `自动领取一次性奖励` 开关（默认关）：关闭时新手任务 / 邀请码 / 激活相关的 GET 全部不发出，aside 展示也不拉取；需要领请到 Loomy 客户端手动操作。
+- 开关打开后按账号节流：可领项 8 小时一轮，确认没有可领项则打标记 7 天一轮，失败 30 分钟后重试；失败逐项写入日志并提示手动领取。
+- 邀请激活终态缓存：确认 `activated: true` 后 7 天内不再查 `/points/activation`。
+- 新手任务 aside 缓存对齐领取节奏：成功 8 小时、任务已领完 7 天、失败仍 5 分钟重试。
+- 删除内置的两枚社区兜底邀请码：默认只绑 `invites.json` 里自己攒到的码，避免拿本号去绑别人的码；需要固定码用 `LOOMY_INVITE_CODE` 显式指定。
+- 额度展示与聊天闸继续分档，并修正 `activatedAt` 时间戳被当成「未激活」的终态缓存 bug；`锁住永久积分` 打开时额度闸再收紧到最多 60 秒，兑现「绝不扣永久积分」。
+
 ## 0.5.8-fork.7 — 2026-12-21
 
 **优化：把发往 Loomy 的积分查询请求压下来**

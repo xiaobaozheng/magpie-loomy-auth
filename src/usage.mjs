@@ -28,10 +28,15 @@
 import { _pure } from "./pure.mjs"
 import {
   USAGE_CACHE_TTL_MS,
+  USAGE_CACHE_TTL_MID_MS,
   USAGE_CACHE_TTL_LONG_MS,
   USAGE_CACHE_LONG_TTL_MIN_POINTS,
   USAGE_FAIL_TTL_MS,
   USAGE_LEAD_POINTS,
+  USAGE_GATE_TTL_RICH_MS,
+  USAGE_GATE_TTL_MID_MS,
+  USAGE_GATE_TTL_UNKNOWN_MS,
+  USAGE_GATE_NEAR_POINTS,
 } from "./constants.mjs"
 import { fetchBalances, fetchDailyLedger } from "./api.mjs"
 import { readTeamUsage, clearPersonalIdentityCache } from "./team.mjs"
@@ -65,13 +70,47 @@ function dailyRemaining(value) {
   return undefined
 }
 
-/** 一条缓存值该保鲜多久：失败 5 秒；剩余充足 10 分钟；其余 60 秒。 */
+/**
+ * 一条缓存值该保鲜多久：失败 5 秒；剩余充足 30 分钟；不宽裕 5 分钟；见底 60 秒。
+ *
+ * 与聊天闸（`gateMaxAgeMs`）分成两套：展示可以更懒，闸门必须更紧。
+ */
 export function usageCacheTtlMs(value) {
   if (value?.error) return USAGE_FAIL_TTL_MS
   const remaining = dailyRemaining(value)
-  return remaining !== undefined && remaining > USAGE_CACHE_LONG_TTL_MIN_POINTS
-    ? USAGE_CACHE_TTL_LONG_MS
-    : USAGE_CACHE_TTL_MS
+  if (remaining === undefined) return USAGE_CACHE_TTL_MS
+  if (remaining > USAGE_CACHE_LONG_TTL_MIN_POINTS) return USAGE_CACHE_TTL_LONG_MS
+  if (remaining > USAGE_GATE_NEAR_POINTS) return USAGE_CACHE_TTL_MID_MS
+  return USAGE_CACHE_TTL_MS
+}
+
+/**
+ * 聊天前额度闸允许的最大缓存年龄：按**上一次读数里的剩余量**分档。
+ *
+ * 分档依据是「读数旧了会不会影响判断」，而不是一律 60 秒：
+ * 剩余充足时，10 分钟前的读数照样能说明「还有额度」；
+ * 剩余见底时，60 秒前的读数都不够，必须现查一次。
+ *
+ * 返回 0 表示「不要用缓存」——`readUsage` 里 `now - hit.at < 0` 恒不成立。
+ */
+export function gateMaxAgeMs(value) {
+  const remaining = dailyRemaining(value)
+  if (remaining === undefined) return USAGE_GATE_TTL_UNKNOWN_MS
+  if (remaining > USAGE_CACHE_LONG_TTL_MIN_POINTS) return USAGE_GATE_TTL_RICH_MS
+  if (remaining > USAGE_GATE_NEAR_POINTS) return USAGE_GATE_TTL_MID_MS
+  return 0
+}
+
+/**
+ * 只读缓存，不发请求：给额度闸挑分档用。
+ *
+ * 跨业务日的旧读数直接当作没有 —— 否则零点过后会拿昨天的剩余量决定今天的保鲜期。
+ */
+export function peekUsage(credential, { now = Date.now() } = {}) {
+  const hit = cache.get(credential.session)
+  if (!hit) return undefined
+  if (beijingCycleDate(hit.at) !== beijingCycleDate(now)) return undefined
+  return hit.value
 }
 
 /**
@@ -79,7 +118,8 @@ export function usageCacheTtlMs(value) {
  *
  * @param credential credentialOf() 的结果
  * @param now epoch 毫秒（注入以便测试）
- * @param maxAgeMs 可选的缓存上限（聊天前的额度闸传 60 秒，禁止用长 TTL）
+ * @param maxAgeMs 可选的缓存上限（聊天前的额度闸按剩余量分档传入，禁止用长 TTL；
+ *                 「锁住永久积分」开着时调用方会再收紧到最多 60 秒）
  */
 export async function readUsage(credential, { now = Date.now(), fetcher = fetch, maxAgeMs } = {}) {
   const key = credential.session

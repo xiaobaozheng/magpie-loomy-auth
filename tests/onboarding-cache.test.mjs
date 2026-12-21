@@ -11,7 +11,7 @@ import {
 const cred = (session) => ({ session })
 const win = { name: "新手任务", aside: true, display: "还剩 9500 积分可领" }
 
-test("成功结果按 60 分钟缓存，过期后重查", async () => {
+test("成功结果按 8 小时缓存，过期后重查", async () => {
   let now = 1_000_000
   let calls = 0
   const cache = createOnboardingCache({
@@ -119,7 +119,7 @@ test("不同 session 各自缓存", async () => {
   assert.equal(calls, 2)
 })
 
-test("窗口为 null（任务已全部领完）按 6 小时终态缓存", async () => {
+test("窗口为 null（任务已全部领完）按 7 天终态缓存", async () => {
   let now = 0
   let calls = 0
   const cache = createOnboardingCache({

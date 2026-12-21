@@ -68,12 +68,12 @@ import {
   PROVIDER,
   PROVIDER_NAME,
   SESSION_TTL_MS,
-  INTEGRATION_BASE,
   USAGE_CACHE_TTL_MS,
+  INTEGRATION_BASE,
 } from "./src/constants.mjs"
 import { claimDailyQuota, loginBySmsCode, fetchBalances, sendSmsCode, fetchOnboarding, claimAllTasks, bindInviteCode, fetchActivation, fetchInviteCodes } from "./src/api.mjs"
 import { staticModels, liveModels } from "./src/models.mjs"
-import { readUsage, publicUsage, quotaToRemember, clearUsageCache } from "./src/usage.mjs"
+import { readUsage, publicUsage, quotaToRemember, clearUsageCache, gateMaxAgeMs, peekUsage } from "./src/usage.mjs"
 import { chatFetch } from "./src/chat.mjs"
 import { createTeamModeController } from "./src/team-mode.mjs"
 import { startWechatLogin, openBrowser } from "./src/wx-login.mjs"
@@ -106,6 +106,30 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     labels: { en: "Lock permanent credits", "zh-TW": "鎖住永久積分", ja: "永久クレジットをロック", de: "Permanent-Guthaben sperren" },
     offLabels: { en: "Off", "zh-TW": "關", ja: "オフ", de: "Aus" },
     onLabels: { en: "On", "zh-TW": "開", ja: "オン", de: "An" },
+    default: false,
+    placement: "accounts",
+    immediate: true,
+  }
+
+  // 「自动领取一次性奖励」开关：默认关。
+  // 新手任务 / 邀请码都是一次性奖励，但检查它们需要 GET activation / invitations，
+  // 而且旧版还会拿本号去绑内置的社区码。默认关闭后，没主动打开的用户不会再为
+  // 这些一次性奖励产生任何请求。
+  const autoClaimRewards = () => (magpie?.option ? magpie.option(PROVIDER, "auto_claim_rewards") === true : false)
+  const AUTO_CLAIM_OPTION = {
+    key: "auto_claim_rewards",
+    label: "自动领取一次性奖励",
+    offLabel: "关",
+    onLabel: "开",
+    labels: {
+      en: "Auto-claim one-time rewards",
+      "zh-TW": "自動領取一次性獎勵",
+      ja: "一回限りの報酬を自動受取",
+      de: "Einmalige Belohnungen automatisch abholen",
+    },
+    offLabels: { en: "Off", "zh-TW": "關", ja: "オフ", de: "Aus" },
+    onLabels: { en: "On", "zh-TW": "開", ja: "オン", de: "An" },
+    description: "开启后每 8 小时检查一次新手任务/邀请码；确认没有可领项则改为 7 天一次。默认关闭。",
     default: false,
     placement: "accounts",
     immediate: true,
@@ -266,7 +290,8 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
 
   // 新手任务：一次性可领的 1 万分，只做 aside 展示（不参与路由）。
   // 它是另一个端点、而 usage 会被频繁刷新，所以单独缓存：
-  // 成功 60 分钟、失败 5 分钟并保留上次成功值（见 src/onboarding-cache.mjs）。
+  // 成功 8 小时、任务已领完 7 天、失败 5 分钟并保留上次成功值
+  // （见 src/onboarding-cache.mjs）。只有打开「自动领取一次性奖励」才会拉它。
   const onboarding = createOnboardingCache({
     fetchWindow: async (credential) => {
       const state = await fetchOnboarding(credential.session)
@@ -295,26 +320,40 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
 
   // ── 一次性奖励自动领取（新手任务 ~1 万 + 邀请码 5 千）──────────────────
   // ⚠ **不是签到**：没有 auth.checkin 钩子，卡上不会出现签到入口。
-  // 触发点是 usage 刷新（magpie 为了算额度 / 做路由一定会调），按账号 12h 节流，
+  // 触发点是 usage 刷新（magpie 为了算额度 / 做路由一定会调）。默认**不跑**，
+  // 只有用户在设置里打开「自动领取一次性奖励」才会进入下面的节流逻辑。
   // 后台 fire-and-forget —— 绝不 await、绝不抛错、绝不影响 usage 的返回值。
-  // 跨宿主重启的「上次尝试」表：只存账号指纹 + 时间戳，不存 session。
+  // 跨宿主重启的「上次尝试」表：只存账号指纹 + 时间戳 + 结果，不存 session。
   const rewardAttempts = loadRewardAttempts()
   const rewardClaiming = new Set()
-  const REWARD_CLAIM_TTL_MS = 12 * 60 * 60_000
-  // 失败（网络抖动 / 上游 5xx）只退避 30 分钟，别把一次抖动锁一整天。
+  // 有活儿可干（领到东西 / 还有任务没领完）→ 8 小时一轮；
+  // 确认什么都没得领 → 7 天一轮；失败 30 分钟重试。
+  const REWARD_CLAIM_TTL_MS = 8 * 60 * 60_000
+  const REWARD_IDLE_TTL_MS = 7 * 24 * 60 * 60_000
   const REWARD_RETRY_TTL_MS = 30 * 60_000
+  // 已确认绑定过邀请码（终态，不会再变）→ 7 天内连 activation 都不查。
+  const REWARD_ACTIVATED_TTL_MS = 7 * 24 * 60 * 60_000
 
   const collectInviteCandidates = async (excludeSession) => inviteCandidates(excludeSession)
 
-  /** 给本账号挑一个可用的邀请码（已兑换过就返回 undefined）。 */
-  const pickInviteFor = async (session) => {
+  /**
+   * 给本账号挑一个可用的邀请码。
+   *
+   * 返回 `{ activated, picked, noCandidate, error }`：
+   *   - `activated: true` → 已绑过，终态；
+   *   - `picked` → 值得尝试绑定的码（调用方去发 POST）；
+   *   - `noCandidate: true` → 自己码库里没有别人的码，没得绑；
+   *   - `error` → 查询本身失败，调用方按失败重试。
+   */
+  const pickInviteFor = async (session, { activated = false } = {}) => {
+    if (activated) return { activated: true }
     let applied
     try {
       const st = await fetchActivation(session)
-      if (st.activated) return undefined
+      if (st.activated) return { activated: true }
       applied = st.appliedInvitationCode
-    } catch {
-      return undefined
+    } catch (e) {
+      return { activated: false, error: e }
     }
     let selfCode
     try {
@@ -326,66 +365,147 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     }
     const candidates = await collectInviteCandidates(session)
     const picked = _pure.pickInviteCode(candidates, selfCode)
-    if (!picked) return undefined
-    if (applied && picked.code === applied) return undefined
-    return picked.code
+    if (!picked) return { activated: false, noCandidate: true }
+    if (applied && picked.code === applied) return { activated: true }
+    return { activated: false, picked: picked.code }
   }
 
-  // 真去领：新手任务（幂等）+ 邀请码（幂等，每号一次）。全部 best-effort。
-  const claimOneTimeRewards = async (session) => {
+  /**
+   * 真去领：新手任务（幂等）+ 邀请码（幂等，每号一次）。全部 best-effort。
+   *
+   * 返回 `{ ok, worked, empty, activated }`：
+   *   - `worked`：确实领到了东西 → 按 8 小时节流；
+   *   - `empty`：确认「没有任务、也没有可绑的码」→ 按 7 天节流；
+   *   - `activated`：邀请码终态的时间戳（调用方落盘）。
+   */
+  const claimOneTimeRewards = async (session, { activated = false } = {}) => {
     let ok = true
+    let worked = false
+    let noTasks = true
+    // `activated` 可能是布尔 true（首次确认）或上次落盘的时间戳（终态缓存）。
+    // 两者都要「跳过 activation 查询」；只认 `=== true` 会把时间戳当成没激活。
+    let activatedAt = Number.isFinite(activated) && activated > 0
+      ? activated
+      : activated === true ? Date.now() : 0
+    let noInviteWork = false
+
     try {
       const state = await fetchOnboarding(session)
-      const { claimed } = await claimAllTasks(session, state.tasks)
+      const pending = _pure.pendingTasks(state.tasks ?? {}).length
+      noTasks = pending === 0
+      const { claimed, failed } = await claimAllTasks(session, state.tasks)
       if (claimed.length > 0) {
+        worked = true
         const gained = claimed.reduce((n, x) => n + x.points, 0)
         onboarding.forget(session)
         clearUsageCache()
         log(`自动领取：新手任务 ${claimed.length} 项(+${gained} 分)`)
       }
+      if (failed.length > 0) {
+        ok = false
+        for (const item of failed) {
+          log(
+            `新手任务领取失败：${item.title ?? item.key}（${item.points} 分）— ${item.message}；请到 Loomy 客户端手动领取`,
+            "warn",
+          )
+        }
+      }
+      // 有任务却一项都没领到 → 按失败处理，30 分钟后重试，别把问题锁 8 小时。
+      if (pending > 0 && claimed.length === 0) ok = false
     } catch (e) {
       ok = false
-      log(`新手任务领取跳过：${e?.message ?? e}`, 'warn')
+      noTasks = false
+      log(`新手任务领取跳过：${e?.message ?? e}；请到 Loomy 客户端手动领取`, "warn")
     }
+
+    if (activatedAt) {
+      // 已绑定过邀请码：终态，不发任何请求。
+      return { ok, worked, empty: ok && noTasks, activated: activatedAt }
+    }
+
     try {
-      const picked = await pickInviteFor(session)
-      if (picked) {
-        const r = await bindInviteCode(session, picked)
-        if (r.ok && !r.alreadyActivated) {
-          clearUsageCache()
-          log(`自动领取：已兑换邀请码 ${picked}`)
+      const pick = await pickInviteFor(session)
+      if (pick.activated) {
+        activatedAt = Date.now()
+      } else if (pick.error) {
+        ok = false
+        log(`邀请状态查询失败：${pick.error?.message ?? pick.error}`, "warn")
+      } else if (pick.picked) {
+        const r = await bindInviteCode(session, pick.picked)
+        if (r.ok) {
+          activatedAt = Date.now()
+          if (!r.alreadyActivated) {
+            worked = true
+            clearUsageCache()
+            log(`自动领取：已兑换邀请码 ${pick.picked}`)
+          }
+        } else {
+          ok = false
+          log(
+            `邀请码绑定失败：${pick.picked} — ${r.message ?? "上游未接受"}；请到 Loomy 客户端手动兑换`,
+            "warn",
+          )
         }
+      } else if (pick.noCandidate) {
+        noInviteWork = true
       }
     } catch (e) {
       ok = false
-      log(`邀请码兑换跳过：${e?.message ?? e}`, 'warn')
+      log(`邀请码兑换跳过：${e?.message ?? e}；请到 Loomy 客户端手动兑换`, "warn")
     }
-    return ok
+
+    return {
+      ok,
+      worked,
+      empty: ok && noTasks && (Boolean(activatedAt) || noInviteWork),
+      activated: activatedAt,
+    }
   }
 
-  // 触发入口：只在真 magpie 里跑（有 client.auth.set）；测试用 client:{} 天然不触发，
+  // 触发入口：只在真 magpie 里跑（有 client.auth.set + 开关）；测试用 client:{} 天然不触发，
   // 因此不会改动任何单测里 usage 的请求次数断言。
   const maybeClaimRewards = (credential) => {
+    if (!autoClaimRewards()) return
     if (typeof client?.auth?.set !== 'function') return
     const session = credential?.session
     if (!session) return
     const owner = ownerTag(session)
     const last = rewardAttempts[owner]
+    const now = Date.now()
+    const activatedRecent = Number.isFinite(last?.activatedAt)
+      && now - last.activatedAt < REWARD_ACTIVATED_TTL_MS
+
     if (last) {
-      const ttl = last.ok ? REWARD_CLAIM_TTL_MS : REWARD_RETRY_TTL_MS
-      if (Date.now() - last.at < ttl) return
+      const ttl = last.ok === false
+        ? REWARD_RETRY_TTL_MS
+        : last.empty === true
+          ? REWARD_IDLE_TTL_MS
+          : REWARD_CLAIM_TTL_MS
+      if (now - last.at < ttl) return
     }
     if (rewardClaiming.has(owner)) return
     rewardClaiming.add(owner)
-    const done = (ok) => {
-      const row = { at: Date.now(), ok }
-      rewardAttempts[owner] = row
+
+    const done = (result) => {
+      const row = {
+        at: Date.now(),
+        ok: result.ok === true,
+        empty: result.empty === true,
+        activatedAt: Number.isFinite(result.activated) && result.activated > 0 ? result.activated : undefined,
+      }
+      rewardAttempts[owner] = {
+        at: row.at,
+        ok: row.ok,
+        ...(row.empty ? { empty: true } : {}),
+        ...(row.activatedAt ? { activatedAt: row.activatedAt } : {}),
+      }
       rememberRewardAttempt(owner, row)
     }
+
     Promise.resolve()
-      .then(() => claimOneTimeRewards(session))
+      .then(() => claimOneTimeRewards(session, { activated: activatedRecent ? last.activatedAt : false }))
       .then(done, (e) => {
-        done(false)
+        done({ ok: false })
         log(`自动领取异常：${e?.message ?? e}`, 'warn')
       })
       .finally(() => rewardClaiming.delete(owner))
@@ -420,7 +540,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       maxConcurrency: 2,
       get options() {
         return magpie?.option
-          ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION, usageRequestLogOption()]
+          ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION, AUTO_CLAIM_OPTION, usageRequestLogOption()]
           : []
       },
       // Loomy 没有续期接口；这个值只影响 magpie 何时「尝试」续期，
@@ -620,9 +740,17 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
             const fresh = await getAuth()
             let current = _pure.credentialOf(fresh) ?? credential
             try { current = await ensureSession(current, provider?.id ?? PROVIDER) } catch {}
-            // 额度闸固定 60 秒新鲜度：长 TTL 只给展示轮询用，避免临近耗尽时
-            // 用 10 分钟前的读数放行、静默烧掉永久积分。
-            const usageValue = await readUsage(current, { maxAgeMs: USAGE_CACHE_TTL_MS }).catch(() => undefined)
+            // 额度闸按剩余量分档（见 src/usage.mjs 的 gateMaxAgeMs）：
+            // 剩余充足时容忍较旧的读数（省请求），剩余见底时每次现查（不推测）。
+            // 「锁住永久积分」开着时再收紧到最多 60 秒：分档最宽允许 10 分钟旧读数，
+            // 而在这 10 分钟里今日额度可能刚好耗尽 —— 那会让上游静默扣永久积分，
+            // 违背这个开关「绝不扣永久」的承诺。
+            const cachedUsage = peekUsage(current)
+            const gateTtl = lockPermanent()
+              ? Math.min(gateMaxAgeMs(cachedUsage), USAGE_CACHE_TTL_MS)
+              : gateMaxAgeMs(cachedUsage)
+            const usageValue = await readUsage(current, { maxAgeMs: gateTtl })
+              .catch(() => undefined)
             const call = (credential) => chatFetch({
               input,
               init,
@@ -670,8 +798,12 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         const requestWindow = usageRequestWindow()
         if (requestWindow) usage.windows = [...(usage.windows ?? []), requestWindow]
         // 新手任务：一次性可领的 1 万分，只做 aside 展示（不参与路由）。
-        // 缓存见 src/onboarding-cache.mjs（成功 60 分钟 / 失败 5 分钟重试）。
-        const extra = value._team ? undefined : await onboardingWindowFor(credential)
+        // 只有打开「自动领取一次性奖励」才拉这个端点：关闭时连展示都不查，
+        // 关闭后一次性奖励相关的 GET 全部归零（领取引导仍可在 Loomy 客户端完成）。
+        // 缓存见 src/onboarding-cache.mjs（成功 8 小时 / 领完 7 天 / 失败 5 分钟重试）。
+        const extra = value._team || !autoClaimRewards()
+          ? undefined
+          : await onboardingWindowFor(credential)
         if (extra) usage.windows = [...(usage.windows ?? []), extra]
 
         // 顺带把能自动领的一次性奖励领了（后台、节流、绝不影响本次 usage 返回）

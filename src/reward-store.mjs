@@ -12,7 +12,8 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 
 const STORE_VERSION = 1
-const KEEP_MS = 7 * 24 * 3600_000
+// 必须比「什么都不用领」的 7 天终态更长，否则终态标记会在到期前被淘汰掉。
+const KEEP_MS = 30 * 24 * 3600_000
 
 export function rewardStorePath() {
   const explicit = String(process.env.LOOMY_REWARD_STORE ?? "").trim()
@@ -23,7 +24,13 @@ export function rewardStorePath() {
   return join(base, "magpie-plugin-loomy-auth", "rewards.json")
 }
 
-/** ownerTag -> { at, ok }；超过 7 天的条目顺手淘汰。 */
+/**
+ * ownerTag -> { at, ok, empty?, activatedAt? }；超过 30 天的条目顺手淘汰。
+ *
+ * `empty`：上次跑完确认「没有可领的任务、也没有可绑的码」，之后按 7 天节流。
+ * `activatedAt`：确认已绑定过邀请码（终态，不会再变），7 天内连 `/points/activation`
+ * 都不用查。
+ */
 export function loadRewardAttempts(path = rewardStorePath(), now = Date.now()) {
   try {
     if (!existsSync(path)) return {}
@@ -34,7 +41,12 @@ export function loadRewardAttempts(path = rewardStorePath(), now = Date.now()) {
     for (const [owner, row] of Object.entries(parsed.entries)) {
       if (!row || !Number.isFinite(row.at)) continue
       if (now - row.at >= KEEP_MS) continue
-      out[owner] = { at: row.at, ok: row.ok === true }
+      out[owner] = {
+        at: row.at,
+        ok: row.ok === true,
+        ...(row.empty === true ? { empty: true } : {}),
+        ...(Number.isFinite(row.activatedAt) ? { activatedAt: row.activatedAt } : {}),
+      }
     }
     return out
   } catch {
@@ -43,11 +55,22 @@ export function loadRewardAttempts(path = rewardStorePath(), now = Date.now()) {
 }
 
 /** 记一次尝试。返回是否写盘成功（失败不影响调用方）。 */
-export function rememberRewardAttempt(owner, { at = Date.now(), ok = false, path = rewardStorePath() } = {}) {
+export function rememberRewardAttempt(
+  owner,
+  { at = Date.now(), ok = false, empty = false, activatedAt, path = rewardStorePath() } = {},
+) {
   if (!owner) return false
   try {
     const entries = loadRewardAttempts(path, at)
-    entries[owner] = { at, ok: ok === true }
+    const prev = entries[owner]
+    // activatedAt 一旦确认就保留；empty 只反映最近一次尝试。
+    const activated = Number.isFinite(activatedAt) ? activatedAt : prev?.activatedAt
+    entries[owner] = {
+      at,
+      ok: ok === true,
+      ...(empty === true ? { empty: true } : {}),
+      ...(Number.isFinite(activated) ? { activatedAt: activated } : {}),
+    }
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, JSON.stringify({ version: STORE_VERSION, entries }, null, 2), "utf8")
     return true

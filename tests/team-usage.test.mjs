@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { LoomyAuthPlugin } from "../index.mjs"
 import { readUsage, publicUsage, quotaToRemember, exhausted, clearUsageCache } from "../src/usage.mjs"
 import { chatFetch } from "../src/chat.mjs"
-import { PERSONAL_IDENTITY_TTL_MS, USAGE_CACHE_TTL_LONG_MS } from "../src/constants.mjs"
+import { PERSONAL_IDENTITY_TTL_MS, USAGE_CACHE_TTL_LONG_MS, USAGE_CACHE_TTL_MID_MS } from "../src/constants.mjs"
 
 const NOW = Date.parse("2026-11-23T10:00:00+08:00")
 const TODAY = "2026-11-23"
@@ -245,7 +245,7 @@ test("剩余充足用长 TTL，到期后跟随服务端切换为个人模式", a
   assert.equal((await readUsage(cred, { now: NOW + 1000, fetcher })).plan, "团队 · 示例团队")
   assert.equal(calls.length, 2)
   assert.equal((await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS - 1, fetcher })).plan, "团队 · 示例团队")
-  assert.equal(calls.length, 2, "团队每日剩余 36800，10 分钟内不重查")
+  assert.equal(calls.length, 2, "团队每日剩余 36800，长 TTL 内不重查")
   const personal = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS, fetcher })
   assert.equal(personal.plan, "个人")
   assert.equal(personal.balance, "0 积分")
@@ -292,7 +292,7 @@ test("已知个人模式在有效期内冷读只查余额，过期后重查身�
   assert.equal(personal.balance, "2000 积分")
   assert.deepEqual(calls.map((c) => c.path), ["/api/v1/user/identity", "/api/v1/points/balance"])
 
-  const cached = await readUsage(cred, { now: NOW + 60_001, fetcher })
+  const cached = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_MID_MS, fetcher })
   assert.equal(cached.plan, "个人")
   assert.deepEqual(calls.map((c) => c.path), [
     "/api/v1/user/identity",
@@ -306,7 +306,8 @@ test("已知个人模式在有效期内冷读只查余额，过期后重查身�
   assert.equal(calls.length, 4)
   assert.equal(calls[3].path, "/api/v1/points/balance")
 
-  const team = await readUsage(cred, { now: NOW + PERSONAL_IDENTITY_TTL_MS, fetcher })
+  // 个人身份 12h 到期后，还要等展示缓存（剩余 500 → 5 分钟档）过期才会真正重读。
+  const team = await readUsage(cred, { now: NOW + PERSONAL_IDENTITY_TTL_MS + USAGE_CACHE_TTL_MID_MS, fetcher })
   assert.equal(team.plan, "团队 · 示例团队")
   assert.deepEqual(calls.slice(4).map((c) => c.path), [
     "/api/v1/user/identity",
@@ -347,7 +348,7 @@ test("身份响应缺少 currentTeamId 不写入个人缓存，下次冷读仍�
   const cred = credential()
   assert.equal((await readUsage(cred, { now: NOW, fetcher })).plan, "个人")
   malformed = false
-  const next = await readUsage(cred, { now: NOW + 60_001, fetcher })
+  const next = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_MID_MS, fetcher })
   assert.equal(next.plan, "团队 · 示例团队")
   assert.deepEqual(calls.map((c) => c.path), [
     "/api/v1/user/identity",

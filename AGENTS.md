@@ -55,7 +55,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 4 | 界面上额度占比是编的 | 今日上限未知时 → `aside` + `used: 0`，显示「N 积分剩余（今日上限未知）」。宁可降级也不谎报占比 | internals 同上 |
 | 5 | 签到界面出现「签到失败 · 每日赠送积分已刷新」这种自相矛盾的行 | `outcome` 必须是契约六值之一（`claimed`/`done`/`ineligible`/`inactive`/`captcha`/`failed`）。返回 `"success"` 会被归为 failed **但保留 message** | internals 同上 |
 | 6 | 额度读数慢、拖慢整张卡片 | 个人热路径用 `/api/v1/points/balance`；团队模式用 `identity` + `team-points/balance` 并按账号缓存，不翻个人流水 | internals 协议要点 |
-| 7 | 签到报「今日额度已刷新」但其实一分没动 / 卡上还挂着假签到入口 | **Loomy 没有每日签到**：每日 5000 由上游按北京 0 点**自动发放**，任何签到接口都不产出额度。**已彻底删除 `auth.checkin` 钩子**（magpie 的 `checkin: false` → 卡上不再显示签到入口）。历史实测：零使用号也是 5000、主号 00:01 就扣 daily、403 拒的号额度也满、`daily-check-in` Δ=0、账本无「每日 +5000」；`points/first-login` 只是**一次性注册奖励**端点。**0.3.1 起**：新手任务/邀请码的一次性自动领取改挂 `auth.usage` 刷新（按号 12h 节流、后台 fire-and-forget），仍无签到入口 | `index.mjs`（无 `auth.checkin`，有 `maybeClaimRewards`）· CHANGELOG 0.3.0/0.3.1 |
+| 7 | 签到报「今日额度已刷新」但其实一分没动 / 卡上还挂着假签到入口 | **Loomy 没有每日签到**：每日 5000 由上游按北京 0 点**自动发放**，任何签到接口都不产出额度。**已彻底删除 `auth.checkin` 钩子**（magpie 的 `checkin: false` → 卡上不再显示签到入口）。历史实测：零使用号也是 5000、主号 00:01 就扣 daily、403 拒的号额度也满、`daily-check-in` Δ=0、账本无「每日 +5000」；`points/first-login` 只是**一次性注册奖励**端点。**0.5.8-fork.8 起**：新手任务/邀请码的一次性领取改成手动开关（默认关，开了 8h / 没任务 7d / 失败 30min），仍无签到入口 | `index.mjs`（无 `auth.checkin`，有 `maybeClaimRewards` 与 `auto_claim_rewards`）· CHANGELOG 0.3.0/0.3.1/0.5.8-fork.8 |
 | 8 | 频繁刷新把上游打烦 / 触发限流 | token 刷新要**节流**，不能每次都打 | internals 协议要点 |
 | 9 | 邀请奖励的数字对不上 | 实测邀请双方**各得 5000**，不是 2000 | internals 协议要点 |
 | 10 | 拿别的账号的凭据去请求，串号 | `getAuth()` 只在当前账号作用域（magpie 的 `inScope`）可见，拿不到别的账号 | internals 协议要点 |
