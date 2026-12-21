@@ -9,7 +9,7 @@
 //
 // 两个文件：
 //   usage-requests.jsonl       每次请求一行（不含 session / token）
-//   usage-request-stats.json   累计总数、按类型、按天统计
+//   usage-request-stats.json   累计总数、按类型、按天与按小时统计
 //
 // 可用 LOOMY_USAGE_REQUEST_LOG 覆盖 JSONL 路径；测试也可直接传路径。
 
@@ -19,6 +19,7 @@ import { dirname, join } from "node:path"
 
 const STORE_VERSION = 1
 const KEEP_DAYS = 120
+const KEEP_HOURS = 24 * 7
 
 const QUERY_KINDS = new Map([
   ["/api/v1/points/balance", "balance"],
@@ -71,6 +72,7 @@ function emptyStats() {
     total: 0,
     byKind: {},
     byDay: {},
+    byHour: {},
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   }
@@ -78,6 +80,10 @@ function emptyStats() {
 
 function beijingDay(ms) {
   return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
+}
+
+function beijingHour(ms) {
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 13)
 }
 
 function loadStats(path) {
@@ -90,6 +96,7 @@ function loadStats(path) {
       total: Math.max(0, Math.floor(parsed.total)),
       byKind: parsed.byKind && typeof parsed.byKind === "object" ? parsed.byKind : {},
       byDay: parsed.byDay && typeof parsed.byDay === "object" ? parsed.byDay : {},
+      byHour: parsed.byHour && typeof parsed.byHour === "object" ? parsed.byHour : {},
     }
   } catch {
     return emptyStats()
@@ -100,6 +107,13 @@ function pruneDays(byDay, today) {
   const cutoff = beijingDay(Date.parse(`${today}T00:00:00Z`) - KEEP_DAYS * 24 * 3600_000)
   for (const day of Object.keys(byDay)) {
     if (day < cutoff) delete byDay[day]
+  }
+}
+
+function pruneHours(byHour, now) {
+  const cutoff = beijingHour(now - KEEP_HOURS * 3600_000)
+  for (const hour of Object.keys(byHour)) {
+    if (hour < cutoff) delete byHour[hour]
   }
 }
 
@@ -128,6 +142,19 @@ export function configureUsageRequestLog({
   return state.enabled
 }
 
+/**
+ * 运行时切换计数，不重载插件。
+ *
+ * 关闭时保留磁盘上的历史；再次打开会从 stats 文件恢复，避免界面把累计数重置为 0。
+ */
+export function setUsageRequestLogEnabled(enabled) {
+  const next = enabled === true
+  if (state.enabled === next) return state.enabled
+  state.enabled = next
+  if (next) state.stats = loadStats(state.statsPath)
+  return state.enabled
+}
+
 /** 只认真正发往积分相关端点的 GET；写端点、模型目录、聊天请求都不计。 */
 export function queryKindFor(method, pathAndQuery) {
   if (String(method).toUpperCase() !== "GET") return null
@@ -149,12 +176,15 @@ export function recordUsageRequest({ method, pathAndQuery, what = "", now = Date
 
   const path = String(pathAndQuery ?? "").split("?")[0]
   const day = beijingDay(now)
+  const hour = beijingHour(now)
   const stats = state.stats
   stats.total += 1
   stats.byKind[kind] = (stats.byKind[kind] ?? 0) + 1
   stats.byDay[day] = (stats.byDay[day] ?? 0) + 1
+  stats.byHour[hour] = (stats.byHour[hour] ?? 0) + 1
   stats.updatedAt = new Date(now).toISOString()
   pruneDays(stats.byDay, day)
+  pruneHours(stats.byHour, now)
 
   const entry = {
     time: new Date(now).toISOString(),
@@ -165,6 +195,8 @@ export function recordUsageRequest({ method, pathAndQuery, what = "", now = Date
     total: stats.total,
     day,
     dayTotal: stats.byDay[day],
+    hour,
+    hourTotal: stats.byHour[hour],
   }
 
   try {
@@ -193,5 +225,26 @@ export function usageRequestStats() {
     ...state.stats,
     byKind: { ...state.stats.byKind },
     byDay: { ...state.stats.byDay },
+    byHour: { ...state.stats.byHour },
+  }
+}
+
+/**
+ * 给 Magpie 的只读窗口：展示今日 / 本小时实际发出的积分查询数。
+ *
+ * `aside: true` 必须保留：这是诊断信息，不是额度，不能参与账号路由排序。
+ */
+export function usageRequestWindow(now = Date.now()) {
+  if (!state.enabled) return undefined
+  const day = beijingDay(now)
+  const hour = beijingHour(now)
+  const dayTotal = Math.max(0, Math.floor(Number(state.stats.byDay[day]) || 0))
+  const hourTotal = Math.max(0, Math.floor(Number(state.stats.byHour[hour]) || 0))
+  return {
+    name: "积分查询请求",
+    used: 0,
+    aside: true,
+    display: `今日 ${dayTotal} 次 · 本小时 ${hourTotal} 次`,
+    unit: "次",
   }
 }

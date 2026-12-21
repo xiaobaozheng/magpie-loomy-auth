@@ -78,7 +78,13 @@ import { createTeamModeController } from "./src/team-mode.mjs"
 import { startWechatLogin, openBrowser } from "./src/wx-login.mjs"
 import { inviteCandidates, ownerTag, rememberInviteCodes } from "./src/invite-store.mjs"
 import { createOnboardingCache } from "./src/onboarding-cache.mjs"
-import { configureUsageRequestLog, usageRequestLogPath, usageRequestStats } from "./src/usage-request-log.mjs"
+import {
+  configureUsageRequestLog,
+  setUsageRequestLogEnabled,
+  usageRequestLogPath,
+  usageRequestStats,
+  usageRequestWindow,
+} from "./src/usage-request-log.mjs"
 
 const API_URL = `${INTEGRATION_BASE}/api/v1`
 
@@ -101,6 +107,18 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     placement: "accounts",
     immediate: true,
   }
+  const USAGE_REQUEST_LOG_OPTION = {
+    key: "usage_request_log",
+    label: "积分查询日志",
+    offLabel: "关",
+    onLabel: "开",
+    labels: { en: "Points request log", "zh-TW": "積分查詢日誌", ja: "ポイント照会ログ", de: "Punkteabfrage-Protokoll" },
+    offLabels: { en: "Off", "zh-TW": "關", ja: "オフ", de: "Aus" },
+    onLabels: { en: "On", "zh-TW": "開", ja: "オン", de: "An" },
+    default: true,
+    placement: "accounts",
+    immediate: true,
+  }
   const log = (message, level = "info") => {
     try {
       client?.app?.log?.({ service: "loomy", level, message })
@@ -111,12 +129,16 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
 
   // 请求计数只在真 Magpie（有 app.log）或显式配置了日志路径时开启；
   // 单元测试用 client:{} 不会写真实用户目录。
-  const requestLogEnabled =
+  const requestLogAvailable =
     typeof client?.app?.log === "function" || Boolean(String(process.env.LOOMY_USAGE_REQUEST_LOG ?? "").trim())
+  const usageRequestLogWanted = () =>
+    !magpie?.option || magpie.option(PROVIDER, "usage_request_log") !== false
+  const syncUsageRequestLog = () =>
+    setUsageRequestLogEnabled(requestLogAvailable && usageRequestLogWanted())
   configureUsageRequestLog({
-    enabled: requestLogEnabled,
+    enabled: requestLogAvailable && usageRequestLogWanted(),
     logger: (entry) => {
-      log(`积分查询 +1：${entry.label}（${entry.path}）· 累计 ${entry.total} 次 · 今日 ${entry.dayTotal} 次`)
+      log(`积分查询 +1：${entry.label}（${entry.path}）· 累计 ${entry.total} 次 · 今日 ${entry.dayTotal} 次 · 本小时 ${entry.hourTotal} 次`)
     },
   })
 
@@ -335,7 +357,11 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       provider: PROVIDER,
       icon: ICON,
       maxConcurrency: 2,
-      get options() { return magpie?.option ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION] : [] },
+      get options() {
+        return magpie?.option
+          ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION, USAGE_REQUEST_LOG_OPTION]
+          : []
+      },
       // Loomy 没有续期接口；这个值只影响 magpie 何时「尝试」续期，
       // 而 refresh 恒返回 undefined，所以不会真的去续。
       refreshLead: 60_000,
@@ -528,6 +554,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
           // 里把它删掉换成真的 token 双头，所以这里给个占位值即可。
           apiKey: "loomy-session",
           async fetch(input, init) {
+            syncUsageRequestLog()
             // ⚠ 每次重新读 auth —— 可能已被写回/标记
             const fresh = await getAuth()
             let current = _pure.credentialOf(fresh) ?? credential
@@ -557,6 +584,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
        * 一句话：**今日池参与路由、永久池只展示、皆空时让这个号沉底。**
        */
       async usage(getAuth, provider) {
+        syncUsageRequestLog()
         const auth = await getAuth()
         const credential = _pure.credentialOf(auth)
         if (!credential) return { error: "未登录", windows: [] }
@@ -576,6 +604,8 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         if (patch) await remember(provider?.id ?? PROVIDER, auth, patch)
 
         const usage = publicUsage(value)
+        const requestWindow = usageRequestWindow()
+        if (requestWindow) usage.windows = [...(usage.windows ?? []), requestWindow]
         // 新手任务：一次性可领的 1 万分，只做 aside 展示（不参与路由）。
         // 缓存见 src/onboarding-cache.mjs（成功 60 分钟 / 失败 5 分钟重试）。
         const extra = value._team ? undefined : await onboardingWindowFor(credential)
@@ -593,6 +623,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       name: PROVIDER_NAME,
 
       async models(provider, { auth } = {}) {
+        syncUsageRequestLog()
         const fallback = staticModels()
         const credential = _pure.credentialOf(auth)
         if (!credential) return fallback
@@ -677,4 +708,5 @@ export const _internal = {
   fetchOnboarding,
   usageRequestLogPath,
   usageRequestStats,
+  usageRequestWindow,
 }

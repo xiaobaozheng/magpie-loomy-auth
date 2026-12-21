@@ -8,7 +8,10 @@ import {
   configureUsageRequestLog,
   queryKindFor,
   recordUsageRequest,
+  setUsageRequestLogEnabled,
   usageRequestLogPath,
+  usageRequestStats,
+  usageRequestWindow,
 } from "../src/usage-request-log.mjs"
 import { fetchBalances, fetchDailyLedger, tokenRequest } from "../src/api.mjs"
 import { _pure } from "../src/pure.mjs"
@@ -46,7 +49,7 @@ test("只把积分相关 GET 识别为查询，写端点/模型目录不算", ()
   assert.equal(queryKindFor("GET", "/api/v1/chat/completions"), null)
 })
 
-test("累计计数、分项、按天与 JSONL 都会落盘，且不包含 session", () => {
+test("累计计数、分项、按天/小时与 JSONL 都会落盘，且不包含 session", () => {
   const paths = setup()
   const now = new Date("2026-12-21T03:00:00.000Z").getTime() // 北京时间 11:00
   recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/points/balance", what: "积分查询", now })
@@ -60,6 +63,7 @@ test("累计计数、分项、按天与 JSONL 都会落盘，且不包含 sessio
   assert.equal(stats.byKind.balance, 1)
   assert.equal(stats.byKind.records, 2)
   assert.equal(stats.byDay["2026-12-21"], 3)
+  assert.equal(stats.byHour["2026-12-21T11"], 3)
 
   const lines = readFileSync(paths.logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line))
   assert.equal(lines.length, 3)
@@ -70,9 +74,53 @@ test("累计计数、分项、按天与 JSONL 都会落盘，且不包含 sessio
   ])
   assert.equal(lines[2].total, 3)
   assert.equal(lines[2].dayTotal, 3)
+  assert.equal(lines[2].hour, "2026-12-21T11")
+  assert.equal(lines[2].hourTotal, 3)
   assert.equal(JSON.stringify(lines).includes("session"), false)
   assert.equal(JSON.stringify(lines).includes("token"), false)
   assert.deepEqual(paths.messages, ["+1 个人积分余额 1", "+1 积分流水 2", "+1 积分流水 3"])
+  assert.deepEqual(usageRequestWindow(now), {
+    name: "积分查询请求",
+    used: 0,
+    aside: true,
+    display: "今日 3 次 · 本小时 3 次",
+    unit: "次",
+  })
+})
+
+test("按北京小时分别统计，跨小时不会串数", () => {
+  const paths = setup()
+  const hour11 = new Date("2026-12-21T03:59:00.000Z").getTime()
+  const hour12 = new Date("2026-12-21T04:01:00.000Z").getTime()
+  recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/points/balance", now: hour11 })
+  recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/points/balance", now: hour12 })
+  recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/points/balance", now: hour12 + 1000 })
+
+  const stats = JSON.parse(readFileSync(paths.statsPath, "utf8"))
+  assert.equal(stats.byDay["2026-12-21"], 3)
+  assert.equal(stats.byHour["2026-12-21T11"], 1)
+  assert.equal(stats.byHour["2026-12-21T12"], 2)
+  assert.equal(usageRequestWindow(hour12).display, "今日 3 次 · 本小时 2 次")
+})
+
+test("关闭日志后不写盘、不计数、不显示，重新开启从历史恢复", () => {
+  const paths = setup()
+  const now = new Date("2026-12-21T03:00:00.000Z").getTime()
+  recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/points/balance", now })
+  const before = readFileSync(paths.statsPath, "utf8")
+
+  assert.equal(setUsageRequestLogEnabled(false), false)
+  assert.equal(usageRequestWindow(now), undefined)
+  recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/points/records", now })
+  assert.equal(readFileSync(paths.statsPath, "utf8"), before, "关闭后不能再写 stats")
+  assert.equal(existsSync(paths.logPath), true)
+  assert.equal(readFileSync(paths.logPath, "utf8").trim().split("\n").length, 1, "关闭后不能再追加 JSONL")
+
+  assert.equal(setUsageRequestLogEnabled(true), true)
+  assert.equal(usageRequestStats().total, 1, "重新开启应从磁盘恢复历史累计")
+  assert.equal(usageRequestWindow(now).display, "今日 1 次 · 本小时 1 次")
+  recordUsageRequest({ method: "GET", pathAndQuery: "/api/v1/user/identity", now })
+  assert.equal(usageRequestStats().total, 2)
 })
 
 test("重启后从 stats 文件恢复累计数", () => {
