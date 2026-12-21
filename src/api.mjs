@@ -163,11 +163,24 @@ export async function fetchBalances(session, fetcher = fetch) {
 
 /** 当前团队由服务端的账号上下文决定，不能从个人钱包或 isInternal 猜。 */
 export async function fetchTeamIdentity(session, fetcher = fetch) {
+  const state = await fetchTeamIdentityState(session, fetcher)
+  return state.kind === "team" ? state.identity : null
+}
+
+/**
+ * 身份读数的三态：明确在团队 / 明确为空串的个人模式 / 字段缺失或畸形。
+ * 只有 `personal` 可以写入个人身份长缓存；`unknown` 沿用旧的个人余额降级，但不缓存。
+ */
+export async function fetchTeamIdentityState(session, fetcher = fetch) {
   const data = await fetchTeamContext(session, fetcher)
-  const id = typeof data.currentTeamId === "string" ? data.currentTeamId.trim() : ""
-  if (!id) return null
+  if (typeof data?.currentTeamId !== "string") return { kind: "unknown" }
+  const id = data.currentTeamId.trim()
+  if (!id) return { kind: "personal" }
   const team = Array.isArray(data.teams) ? data.teams.find((row) => row?.teamId === id) : undefined
-  return { id, name: typeof team?.name === "string" ? team.name.trim() : "" }
+  return {
+    kind: "team",
+    identity: { id, name: typeof team?.name === "string" ? team.name.trim() : "" },
+  }
 }
 
 /** 成员资格与当前身份分开读取；个人模式下仍可有已加入的团队。 */

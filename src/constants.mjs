@@ -48,6 +48,15 @@ export const USAGE_CACHE_TTL_MS = 60_000
 export const USAGE_FAIL_TTL_MS = 5_000
 
 /**
+ * 已确认处于个人模式的身份缓存（fork 本地优化）。
+ *
+ * 个人号冷读只打 `/points/balance`（1 GET），不再每次先打一次 `/user/identity`；
+ * 只缓存「当前是个人」这一结论，不缓存团队身份或失败结果。过期后重查身份，
+ * 以跟随服务端被切到团队；官方客户端里切换团队最多滞后这个 TTL 才显示。
+ */
+export const PERSONAL_IDENTITY_TTL_MS = 12 * 60 * 60_000
+
+/**
  * 耗尽闸的提前量：剩余额度低于这个值就**按已耗尽处理**。
  *
  * 为什么：每日池耗尽时上游的报错形态是 HTTP 400「积分余额不足」，

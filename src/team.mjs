@@ -1,10 +1,19 @@
 // 团队积分：共享余额和当前成员的每日限额是两项独立约束。
 // 个人钱包即使有分，也不能当作当前团队的可用额度。
 
-import { fetchTeamIdentity, fetchTeamBalances } from "./api.mjs"
+import { fetchTeamIdentityState, fetchTeamBalances } from "./api.mjs"
 import { _pure } from "./pure.mjs"
+import { PERSONAL_IDENTITY_TTL_MS } from "./constants.mjs"
 
 const { beijingCycleDate, beijingResetAt } = _pure
+const personalIdentityUntil = new Map()
+let personalIdentityGeneration = 0
+
+/** 清掉已知个人模式缓存（切账号 / 清 usage 缓存时用）。 */
+export function clearPersonalIdentityCache() {
+  personalIdentityGeneration += 1
+  personalIdentityUntil.clear()
+}
 
 /** 缺字段不是 0；尤其不能把 null / 空串当成「团队已耗尽」。 */
 function points(value) {
@@ -19,9 +28,24 @@ function dailyTextWindow(display) {
 
 /** 返回 null 才表示服务端当前处于个人模式；查询失败交给 usage 如实报错。 */
 export async function readTeamUsage(credential, now, fetcher) {
-  const identity = await fetchTeamIdentity(credential.session, fetcher)
+  const session = credential.session
+  const personalUntil = personalIdentityUntil.get(session)
+  if (personalUntil !== undefined) {
+    if (now < personalUntil) return null
+    personalIdentityUntil.delete(session)
+  }
+  const generation = personalIdentityGeneration
+  const state = await fetchTeamIdentityState(session, fetcher)
+  const identity = state.kind === "team" ? state.identity : null
+  if (generation === personalIdentityGeneration) {
+    if (state.kind === "personal") {
+      personalIdentityUntil.set(session, now + PERSONAL_IDENTITY_TTL_MS)
+      return null
+    }
+    if (state.kind === "team") personalIdentityUntil.delete(session)
+  }
   if (!identity) return null
-  const data = await fetchTeamBalances(credential.session, fetcher)
+  const data = await fetchTeamBalances(session, fetcher)
   // 两次 GET 之间用户可能在客户端切了团队，不把另一团队的余额贴到旧名字上。
   if (data.teamId !== identity.id) throw new Error("团队已切换或读数不一致，请刷新积分")
   const balance = points(data.currentBalance)
