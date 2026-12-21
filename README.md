@@ -102,6 +102,22 @@ GET（`onboarding` / `activation` / `invitations`）。为了不让没需求的�
 关闭开关后不再记录新请求，也不显示统计窗口；重新打开会恢复已有历史累计。
 可用 `LOOMY_USAGE_REQUEST_LOG` 覆盖 JSONL 路径。
 
+## 查询限速（防上游风控）
+
+所有非聊天的积分查询共用一套按账号的出站节奏器，用来削掉「同一秒连打 6~9 个端点」这种脚本形态：
+
+- **串行**：同一账号同时只有一个查询在飞；
+- **最小间隔**：两次查询之间至少 900ms，再加 0~300ms 随机抖动（固定间隔本身就是机器指纹）；
+- **令牌桶**：每账号 20 次/分钟、最多攒 8 个。冷启动那一簇（identity×2 + balance + onboarding×2 + activation + invitations）一次放完，超出的排队等令牌，而不是连发。
+
+只覆盖积分查询通道；聊天请求走 `src/chat.mjs` 自己的节流，登录 / 短信 / 微信扫码不经过这套节奏器。
+单测注入的 stub fetcher 不排队。可用环境变量调整：
+
+- `LOOMY_QUERY_PACING=0` 整体关闭；
+- `LOOMY_QUERY_GAP_MS`（默认 900）、`LOOMY_QUERY_JITTER_MS`（默认 300）、
+  `LOOMY_QUERY_PER_MIN`（默认 20）、`LOOMY_QUERY_BURST`（默认 8）覆盖各档；
+- 变量留空按默认值处理，不会被 `Number("")` 变成 0 而误关限速。
+
 ## 额度
 
 今日池 / 永久池 / 团队池按 magpie 的路由语义上报（见 `docs/internals.md`）。

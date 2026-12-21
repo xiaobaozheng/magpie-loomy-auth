@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.9 — 2026-12-22
+
+**优化：给积分查询加统一出站限速，削平冷启动与翻页突发**
+
+- 同一账号的查询串行 + 900ms 最小间隔 + 0~300ms 抖动，再加 20 次/分钟、burst 8 的令牌桶；冷启动一簇 7~9 个 GET 一次放完，超出排队而不是连发。
+- 只作用于积分查询通道；聊天与登录 / 短信 / 微信扫码不受影响；单测注入的 stub fetcher 不排队。
+- 支持 `LOOMY_QUERY_PACING=0` 关闭，及 GAP / JITTER / PER_MIN / BURST 覆盖；空串按默认值回退，不会误关限速或卡成 1 次/分钟。
+- 请求日志改为在真正出站前记账（排队等待不再算作已发送），网络失败仍计入。
+- 限速器自身的异常不再包装成「网络异常」，避免掩盖编程错误。
+
 ## 0.5.8-fork.8 — 2026-12-22
 
 **优化：把一次性奖励改成手动开关，并进一步压降查询请求**
