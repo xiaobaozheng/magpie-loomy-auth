@@ -70,6 +70,7 @@ test("首次 sync 绝不下发切换：宿主此时还没声明开关，读到�
 test("团队切个人再切团队，直接调用官方接口并查身份确认", async () => {
   const s = setup()
   await s.controller.sync(credential(), s.fetcher)
+  s.controller.options()
   s.selected = false
   assert.equal(await s.controller.sync(credential(), s.fetcher), true)
   assert.equal(s.current, "")
@@ -108,8 +109,11 @@ test("退出团队隐藏设置，查询失败保留已知成员状态", async ()
 })
 test("多个团队优先当前团队；切个人再切团队仍选同一个", async () => {
   const s = setup({ current: "second", teams: [{ teamId: "first", status: "active" }, { teamId: "second", status: "active" }] })
+  await s.controller.sync(credential(), s.fetcher)
+  s.controller.options()
   s.selected = false
   await s.controller.sync(credential(), s.fetcher)
+  assert.equal(s.current, "")
   s.selected = true
   await s.controller.sync(credential(), s.fetcher)
   assert.equal(s.current, "second")
@@ -117,6 +121,7 @@ test("多个团队优先当前团队；切个人再切团队仍选同一个", as
 test("服务端未切成功报错；响应断开后可重试", async () => {
   const s = setup()
   await s.controller.sync(credential(), s.fetcher) // 基线：首次 sync 只记录，不下发
+  s.controller.options()
   s.selected = false
   s.ignorePost = true
   await assert.rejects(s.controller.sync(credential(), s.fetcher), /未生效/)
@@ -129,6 +134,8 @@ test("服务端未切成功报错；响应断开后可重试", async () => {
 })
 test("同账号并发刷新不重复切换；客户端自行切换会使额度缓存失效", async () => {
   const s = setup()
+  await s.controller.sync(credential(), s.fetcher)
+  s.controller.options()
   s.selected = false
   await Promise.all([s.controller.sync(credential(), s.fetcher), s.controller.sync(credential(), s.fetcher)])
   assert.equal(s.calls.filter(c => c.method === "POST").length, 1)
@@ -139,8 +146,9 @@ test("同账号并发刷新不重复切换；客户端自行切换会使额度�
 })
 test("多账号隔离团队目标", async () => {
   const s = setup()
-  s.selected = false
   await s.controller.sync(credential("one"), s.fetcher) // 账号一基线（只记录）
+  s.controller.options()
+  s.selected = false
   s.current = ""
   s.teams = [{ teamId: "other", status: "active" }]
   await s.controller.sync(credential("two"), s.fetcher) // 账号二基线：记住自己的目标 other
@@ -198,6 +206,7 @@ test("用户拨动开关时不受 TTL 限制，立刻联网下发", async () => 
   const cred = credential()
 
   await controller.sync(cred, fetcher)
+  controller.options()
   selected = false
   assert.equal(await controller.sync(cred, fetcher), true)
   assert.equal(current, "")

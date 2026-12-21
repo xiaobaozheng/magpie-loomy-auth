@@ -1,6 +1,6 @@
 {
   "name": "@johorion/magpie-loomy-auth",
-  "version": "0.5.8-fork.9",
+  "version": "0.5.8-fork.10",
   "description": "讯飞 Loomy 接进 magpie：微信扫码 / 短信 / 粘贴 session 三种纯网络登录，官方客户端可以不装；聊天请求头逐条对齐官方（含 x-session-affinity / traceparent）；系统提示词不注入；凭据脱敏与上游白名单；今日 / 永久 / 团队三个积分池按宿主路由口径上报；可选「锁住永久积分」。",
   "type": "module",
   "main": "./index.mjs",

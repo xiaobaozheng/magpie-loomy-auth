@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.10 — 2026-12-22
+
+**优化：额度 / 身份 / 团队状态跨重启持久化，并收紧 500 分及以下档位**
+
+- 额度缓存、`personalIdentity`（12 小时）、`teamMode`（10 分钟）按账号指纹写入 `cache.json`；宿主重启后仍在 TTL 内直接复用，消除重启后的 identity + balance + records 冷读风暴。
+- 磁盘只存指纹、时间戳和读数（含额度窗口文案与团队 ID），不存 session / token / 手机号；保留原始 `at`/`until`/`syncedAt`，TTL 与北京业务日校验不变，`clearUsageCache()` / 确认切换团队时同步清除对应磁盘条目。
+- 档位边界由 1000/100 调整为 **1000/500**（时间不变）：剩余 >1000 展示 30 分钟 / 闸 10 分钟；500 < 剩余 ≤ 1000 展示 5 分钟 / 闸 5 分钟；≤500 展示 60 秒 / 每次聊天前现查。
+
 ## 0.5.8-fork.9 — 2026-12-22
 
 **优化：给积分查询加统一出站限速，削平冷启动与翻页突发**

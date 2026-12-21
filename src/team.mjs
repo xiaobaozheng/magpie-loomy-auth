@@ -4,15 +4,47 @@
 import { fetchTeamIdentityState, fetchTeamBalances } from "./api.mjs"
 import { _pure } from "./pure.mjs"
 import { PERSONAL_IDENTITY_TTL_MS } from "./constants.mjs"
+import { cacheKey, cacheStorePath, readCacheStore, updateCacheStore } from "./cache-store.mjs"
 
 const { beijingCycleDate, beijingResetAt } = _pure
 const personalIdentity = new Map() // session -> { seq, until? }
+const persistedIdentity = new Map() // 指纹 -> { until }
+let persistedPath
 let personalIdentityGeneration = 0
+
+function ensurePersistedIdentityLoaded(now) {
+  const path = cacheStorePath()
+  if (persistedPath === path) return
+  persistedPath = path
+  persistedIdentity.clear()
+  if (!path) return
+  const store = readCacheStore({ path, now })
+  for (const [fp, row] of Object.entries(store.personalIdentity)) persistedIdentity.set(fp, row)
+}
+
+function forgetPersistedIdentity(fp, now) {
+  persistedIdentity.delete(fp)
+  updateCacheStore((store) => {
+    delete store.personalIdentity[fp]
+  }, { now })
+}
+
+function rememberPersistedIdentity(fp, until, now) {
+  persistedIdentity.set(fp, { until })
+  updateCacheStore((store) => {
+    store.personalIdentity[fp] = { until }
+  }, { now })
+}
 
 /** 清掉已知个人模式缓存（切账号 / 清 usage 缓存时用）。 */
 export function clearPersonalIdentityCache() {
   personalIdentityGeneration += 1
   personalIdentity.clear()
+  persistedIdentity.clear()
+  persistedPath = cacheStorePath()
+  updateCacheStore((store) => {
+    store.personalIdentity = {}
+  })
 }
 
 /** 缺字段不是 0；尤其不能把 null / 空串当成「团队已耗尽」。 */
@@ -29,8 +61,16 @@ function dailyTextWindow(display) {
 /** 返回 null 才表示服务端当前处于个人模式；查询失败交给 usage 如实报错。 */
 export async function readTeamUsage(credential, now, fetcher) {
   const session = credential.session
+  const fp = cacheKey(session)
+  ensurePersistedIdentityLoaded(now)
   const cached = personalIdentity.get(session)
   if (cached?.until !== undefined && now < cached.until) return null
+  // 宿主重启后内存为空，但磁盘上的「个人模式」结论仍在 12h 有效期内 → 不再查 identity。
+  const disk = persistedIdentity.get(fp)
+  if (disk && now < disk.until) {
+    personalIdentity.set(session, { seq: cached?.seq ?? 0, until: disk.until })
+    return null
+  }
   const generation = personalIdentityGeneration
   const requestSeq = (cached?.seq ?? 0) + 1
   personalIdentity.set(session, { seq: requestSeq })
@@ -40,9 +80,12 @@ export async function readTeamUsage(credential, now, fetcher) {
     if (state.kind === "team") {
       // 任一团队读数都清掉已知个人状态；旧请求的团队结果宁可多查一次
       if (current?.until !== undefined) current.until = undefined
+      forgetPersistedIdentity(fp, now)
     } else if (state.kind === "personal" && current?.seq === requestSeq) {
       // 只有最新发起的身份请求才能把「个人」写长缓存
-      personalIdentity.set(session, { seq: requestSeq, until: now + PERSONAL_IDENTITY_TTL_MS })
+      const until = now + PERSONAL_IDENTITY_TTL_MS
+      personalIdentity.set(session, { seq: requestSeq, until })
+      rememberPersistedIdentity(fp, until, now)
       return null
     }
   }

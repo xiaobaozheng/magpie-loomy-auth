@@ -57,12 +57,13 @@ test("TTL 选择：剩余充足 30 分钟、不宽裕 5 分钟、见底 / 读不
   })
   assert.equal(usageCacheTtlMs(personal(USAGE_CACHE_LONG_TTL_MIN_POINTS + 1)), USAGE_CACHE_TTL_LONG_MS)
   assert.equal(usageCacheTtlMs(personal(USAGE_CACHE_LONG_TTL_MIN_POINTS)), USAGE_CACHE_TTL_MID_MS)
-  assert.equal(usageCacheTtlMs(personal(101)), USAGE_CACHE_TTL_MID_MS)
-  assert.equal(usageCacheTtlMs(personal(100)), USAGE_CACHE_TTL_MS)
+  assert.equal(usageCacheTtlMs(personal(501)), USAGE_CACHE_TTL_MID_MS)
+  assert.equal(usageCacheTtlMs(personal(500)), USAGE_CACHE_TTL_MS)
   assert.equal(usageCacheTtlMs(personal(0)), USAGE_CACHE_TTL_MS)
   assert.equal(usageCacheTtlMs({ windows: [{ name: "今日积分", aside: true }] }), USAGE_CACHE_TTL_MS)
   assert.equal(usageCacheTtlMs({ error: "boom", windows: [] }), USAGE_FAIL_TTL_MS)
-  assert.equal(usageCacheTtlMs({ _team: { balance: 900, remaining: 1200 }, windows: [] }), USAGE_CACHE_TTL_MID_MS)
+  assert.equal(usageCacheTtlMs({ _team: { balance: 900, remaining: 600 }, windows: [] }), USAGE_CACHE_TTL_MID_MS)
+  assert.equal(usageCacheTtlMs({ _team: { balance: 900, remaining: 500 }, windows: [] }), USAGE_CACHE_TTL_MS)
   assert.equal(usageCacheTtlMs({ _team: { balance: 5000, remaining: 4000 }, windows: [] }), USAGE_CACHE_TTL_LONG_MS)
   assert.equal(usageCacheTtlMs({ _team: { balance: 5000 }, windows: [] }), USAGE_CACHE_TTL_LONG_MS)
 })
@@ -74,8 +75,8 @@ test("额度闸分档：剩余充足 10 分钟、偏少 5 分钟、见底必须�
   assert.equal(gateMaxAgeMs(personal(5000)), USAGE_GATE_TTL_RICH_MS)
   assert.equal(gateMaxAgeMs(personal(USAGE_CACHE_LONG_TTL_MIN_POINTS + 1)), USAGE_GATE_TTL_RICH_MS)
   assert.equal(gateMaxAgeMs(personal(USAGE_CACHE_LONG_TTL_MIN_POINTS)), USAGE_GATE_TTL_MID_MS)
-  assert.equal(gateMaxAgeMs(personal(101)), USAGE_GATE_TTL_MID_MS)
-  assert.equal(gateMaxAgeMs(personal(100)), 0)
+  assert.equal(gateMaxAgeMs(personal(501)), USAGE_GATE_TTL_MID_MS)
+  assert.equal(gateMaxAgeMs(personal(500)), 0)
   assert.equal(gateMaxAgeMs(personal(0)), 0)
   assert.equal(gateMaxAgeMs({ windows: [{ name: "今日积分", aside: true }] }), USAGE_GATE_TTL_UNKNOWN_MS)
   assert.equal(gateMaxAgeMs({ error: "boom", windows: [] }), USAGE_GATE_TTL_UNKNOWN_MS)
@@ -111,7 +112,7 @@ test("展示轮询：剩余充足时 60 秒内不重查，30 分钟后才刷新"
 
 test("剩余不宽裕按 5 分钟刷新，见底才退回 60 秒", async () => {
   clearUsageCache()
-  const { fetcher, calls } = personalStub({ daily: 500 })
+  const { fetcher, calls } = personalStub({ daily: 800 })
   const cred = credential()
   await readUsage(cred, { now: NOW, fetcher })
   await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_MS, fetcher })
@@ -120,7 +121,7 @@ test("剩余不宽裕按 5 分钟刷新，见底才退回 60 秒", async () => {
   assert.equal(calls.filter((p) => p.endsWith("/points/balance")).length, 2)
 
   clearUsageCache()
-  const near = personalStub({ daily: 80 })
+  const near = personalStub({ daily: 450 })
   const nearCred = credential()
   await readUsage(nearCred, { now: NOW, fetcher: near.fetcher })
   await readUsage(nearCred, { now: NOW + USAGE_CACHE_TTL_MS, fetcher: near.fetcher })
@@ -138,7 +139,7 @@ test("聊天前的额度闸用 maxAgeMs 把长 TTL 压回 60 秒", async () => {
 
 test("剩余见底时额度闸忽略缓存：1 秒后也必须现查", async () => {
   clearUsageCache()
-  const { fetcher, calls } = personalStub({ daily: 80 })
+  const { fetcher, calls } = personalStub({ daily: 450 })
   const cred = credential()
   await readUsage(cred, { now: NOW, fetcher })
   const at = NOW + 1

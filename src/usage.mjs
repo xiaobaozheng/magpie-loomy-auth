@@ -40,13 +40,46 @@ import {
 } from "./constants.mjs"
 import { fetchBalances, fetchDailyLedger } from "./api.mjs"
 import { readTeamUsage, clearPersonalIdentityCache } from "./team.mjs"
+import { cacheKey, cacheStorePath, readCacheStore, updateCacheStore } from "./cache-store.mjs"
 
 const { beijingCycleDate, balanceLine, windowsOf } = _pure
 
 const cache = new Map() // session -> { at, value }
+const persistedUsage = new Map() // 指纹 -> { at, value }（cache.json 的 usage 分区）
+let persistedPath
 const cacheSeq = new Map() // session -> 最近一次冷读序号
 const pending = new Map() // session -> 正在进行的冷读 Promise
 let cacheGeneration = 0
+
+function ensurePersistedLoaded(now) {
+  const path = cacheStorePath()
+  if (persistedPath === path) return
+  persistedPath = path
+  persistedUsage.clear()
+  if (!path) return
+  const store = readCacheStore({ path, now })
+  for (const [fp, row] of Object.entries(store.usage)) persistedUsage.set(fp, row)
+}
+
+/** 磁盘上不存手机号 / 账号标签，返回时再从凭据补回来。 */
+function withoutUser(value) {
+  if (!value || typeof value !== "object") return value
+  const { user, ...rest } = value
+  return rest
+}
+
+function withUser(value, credential) {
+  const user = credential?.accountId || credential?.phone
+  if (!user || !value || value.user) return value
+  return { ...value, user }
+}
+
+function persistUsage(fp, at, value) {
+  if (!value || value.error) return
+  updateCacheStore((store) => {
+    store.usage[fp] = { at, value: withoutUser(value) }
+  }, { now: at })
+}
 
 /**
  * 读不出「今日剩余」时返回 undefined（调用方退回短 TTL）。
@@ -108,9 +141,11 @@ export function gateMaxAgeMs(value) {
  */
 export function peekUsage(credential, { now = Date.now() } = {}) {
   const hit = cache.get(credential.session)
-  if (!hit) return undefined
-  if (beijingCycleDate(hit.at) !== beijingCycleDate(now)) return undefined
-  return hit.value
+  if (hit && beijingCycleDate(hit.at) === beijingCycleDate(now)) return withUser(hit.value, credential)
+  ensurePersistedLoaded(now)
+  const disk = persistedUsage.get(cacheKey(credential.session))
+  if (!disk || beijingCycleDate(disk.at) !== beijingCycleDate(now)) return undefined
+  return withUser(disk.value, credential)
 }
 
 /**
@@ -123,12 +158,29 @@ export function peekUsage(credential, { now = Date.now() } = {}) {
  */
 export async function readUsage(credential, { now = Date.now(), fetcher = fetch, maxAgeMs } = {}) {
   const key = credential.session
+  const fp = cacheKey(key)
+  ensurePersistedLoaded(now)
   const hit = cache.get(key)
   if (hit && beijingCycleDate(hit.at) === beijingCycleDate(now)) {
     const ttl = maxAgeMs === undefined
       ? usageCacheTtlMs(hit.value)
       : Math.min(usageCacheTtlMs(hit.value), maxAgeMs)
-    if (now - hit.at < ttl) return hit.value
+    const age = now - hit.at
+    if (age >= 0 && age < ttl) return withUser(hit.value, credential)
+  }
+
+  // 宿主重启后内存为空，但磁盘上的读数仍在 TTL 内 → 直接复用，不再打上游。
+  const disk = persistedUsage.get(fp)
+  if (disk && beijingCycleDate(disk.at) === beijingCycleDate(now)) {
+    const ttl = maxAgeMs === undefined
+      ? usageCacheTtlMs(disk.value)
+      : Math.min(usageCacheTtlMs(disk.value), maxAgeMs)
+    const age = now - disk.at
+    if (age >= 0 && age < ttl) {
+      const value = withUser(disk.value, credential)
+      cache.set(key, { at: disk.at, value })
+      return value
+    }
   }
 
   // 同一 session 的并发冷读共享同一个请求：tray 轮询与聊天请求同时命中
@@ -153,6 +205,11 @@ export async function readUsage(credential, { now = Date.now(), fetcher = fetch,
     // clearUsageCache() 之后，旧请求既不许回写，也不许被新的调用方复用。
     if (generation === cacheGeneration && cacheSeq.get(key) === requestSeq) {
       cache.set(key, { at: now, value })
+      if (!value.error) {
+        const persisted = { at: now, value: withoutUser(value) }
+        persistedUsage.set(fp, persisted)
+        persistUsage(fp, now, value)
+      }
     }
     return value
   })()
@@ -270,6 +327,11 @@ export function clearUsageCache() {
   cache.clear()
   cacheSeq.clear()
   pending.clear()
+  persistedUsage.clear()
+  persistedPath = cacheStorePath()
+  updateCacheStore((store) => {
+    store.usage = {}
+  })
   clearPersonalIdentityCache()
 }
 

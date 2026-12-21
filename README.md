@@ -121,10 +121,16 @@ GET（`onboarding` / `activation` / `invitations`）。为了不让没需求的�
 ## 额度
 
 今日池 / 永久池 / 团队池按 magpie 的路由语义上报（见 `docs/internals.md`）。
-额度读数按剩余量分档缓存：剩余 >1000 分时展示轮询 30 分钟一次，100–1000 分 5 分钟一次，
-≤100 分退回 60 秒。聊天前的额度闸用同一份分档但更紧：>1000 分容忍 10 分钟旧读数，
-100–1000 分容忍 5 分钟，≤100 分则每次请求前现查一次。
+额度读数按剩余量分档缓存：剩余 >1000 分时展示轮询 30 分钟一次，500 < 剩余 ≤ 1000 分时 5 分钟一次，
+剩余 ≤500 分退回 60 秒。聊天前的额度闸用同一份分档但更紧：>1000 分容忍 10 分钟旧读数，
+500 < 剩余 ≤ 1000 分容忍 5 分钟，剩余 ≤500 分则每次请求前现查一次。
 插件在聊天前用缓存的额度读数做本地闸，耗尽直接 429，不去撞上游报错。
+
+额度缓存、`personalIdentity`（12 小时）和 `teamMode`（10 分钟）按账号指纹落盘到
+`%APPDATA%\magpie-plugin-loomy-auth\cache.json`（其它平台 `~/.config/magpie-plugin-loomy-auth/cache.json`，
+可用 `LOOMY_CACHE_STORE` 覆盖）：宿主重启后仍在 TTL 内就直接复用，不再重复打
+identity / balance / records。磁盘只存指纹、时间戳与读数（含额度窗口文案与团队 ID，`plan` 文案里可能带团队名），不存 session / token / 手机号；
+原始 `at`/`until`/`syncedAt` 保留，跨业务日与 TTL 校验照旧；`clearUsageCache()` 会同步清除磁盘上的额度与个人身份缓存。
 
 ## 锁住永久积分
 
