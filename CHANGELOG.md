@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.11 — 2026-12-22
+
+**发布：整理 GitHub 直装入口，方便他人安装本 fork**
+
+- README 的安装命令改为 `magpie plugin add github:xiaobaozheng/magpie-loomy-auth`，并注明 npm 上的 `@johorion/magpie-loomy-auth` 是上游版。
+- `package.json` 的 `repository`、`homepage`、`bugs` 均指向 `xiaobaozheng/magpie-loomy-auth`。
+- 本版只调整安装入口与元数据，插件行为不变。
+
 ## 0.5.8-fork.10 — 2026-12-22
 
 **优化：额度 / 身份 / 团队状态跨重启持久化，并收紧 500 分及以下档位**
