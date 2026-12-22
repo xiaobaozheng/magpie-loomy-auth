@@ -131,19 +131,37 @@ export const USAGE_DISPLAY_READ_AGE_MIN_MS = 10 * 60_000
 export const ONBOARDING_DONE_TTL_MS = 7 * 24 * 3600_000
 
 /**
- * 团队身份的本地同步窗口：开关没有变化时，宿主每次拉模型不再白打一次 identity。
- * 官方客户端里切团队最多滞后这个时间才被插件发现。
+ * 身份读数（`GET /api/v1/user/identity`）的分档缓存（fork 本地优化）。
+ *
+ * 同一份读数回答两件事：**当前在不在团队**（读团队池还是个人钱包、开关的默认值），
+ * 以及**这个号到底加入过团队没有**（「积分账户」开关要不要出现）。
+ *
+ * 改造前这张表是两套：`team.mjs` 只缓存「当前=个人」12 小时，`team-mode.mjs`
+ * 又每 10 分钟无条件重查一次 —— 对纯个人号来说，一天有一百多次请求在问一个
+ * 答案长期不变的问题（实测两个账号的 `teams` 恒为 `[]`）。
+ *
+ * 分档按「加入过团队没有」而不是「当前在不在团队」：
+ *   - `teams: []`（从未加入团队）：只有主动加团才会变          → 7 天；
+ *   - 有团队（`currentTeamId === ""` 的在个人 与 已在团队 都算）：用户随时可能拨开关 → 24 小时。
+ *
+ * ⚠ 代价（已知并接受）：在官方客户端加团后，**拨开关 / 手动刷新 / 重启之前**
+ *   卡片仍按个人钱包显示，最长到 7 天。反过来这 7 天换来的是纯个人号
+ *   identity 请求 ≈ 0。
+ *
+ * 回滚：`LOOMY_IDENTITY_TTL=<毫秒>` 覆盖两档（`0` = 关掉身份缓存，每次现查）。
  */
-export const TEAM_SYNC_TTL_MS = 10 * 60_000
+export const IDENTITY_NO_TEAM_TTL_MS = 7 * 24 * 3600_000
+export const IDENTITY_WITH_TEAM_TTL_MS = 24 * 3600_000
 
 /**
- * 已确认处于个人模式的身份缓存（fork 本地优化）。
- *
- * 个人号冷读只打 `/points/balance`（1 GET），不再每次先打一次 `/user/identity`；
- * 只缓存「当前是个人」这一结论，不缓存团队身份或失败结果。过期后重查身份，
- * 以跟随服务端被切到团队；官方客户端里切换团队最多滞后这个 TTL 才显示。
+ * 一次冷启动会从两条路各问一次身份（`team-mode.sync` 决定开关、`usage` 决定钱包）。
+ * 结论可缓存时第二次本来就免费；这个短窗兜住「结论不可缓存」的那一次
+ * （字段缺失 / 畸形），也兜住两边几乎同时发起的情况 —— 同一簇里 identity 只出站一次。
  */
-export const PERSONAL_IDENTITY_TTL_MS = 12 * 60 * 60_000
+export const IDENTITY_SHARED_WINDOW_MS = 60_000
+
+/** `LOOMY_IDENTITY_TTL` 的合法值才覆盖分档；空串 / 非数字 / 负数一律忽略。 */
+export const IDENTITY_TTL_OVERRIDE_MS = envMs("LOOMY_IDENTITY_TTL")
 
 /**
  * 耗尽闸的提前量：剩余额度低于这个值就**按已耗尽处理**。
@@ -256,4 +274,12 @@ export const LOOMY_CHAT_VERSION = "2.0.0"
 
 function trim(v) {
   return typeof v === "string" ? v.trim().replace(/\/+$/, "") : ""
+}
+
+/** 环境变量里的毫秒数；空串回退 undefined（`Number("") === 0` 会把「没配」读成 0）。 */
+function envMs(name) {
+  const raw = trim(process.env[name] ?? "")
+  if (!raw) return undefined
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
 }
