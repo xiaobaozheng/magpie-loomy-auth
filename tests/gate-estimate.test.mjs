@@ -345,16 +345,17 @@ test("复用推导响应：推导那一轮不为校准再开一页流水，上�
   const daily = value.windows.find((w) => w.name === "今日积分")
   assert.equal(daily.limit, 1200 + 480, "上限 = 当前余额 + 今日已扣（推导仍在）")
 
-  // 推导出来的上限会被写回凭据（quotaToRemember），此后每次真读只剩「校准页」这一条流水请求
+  // 推导出来的上限会被写回凭据（quotaToRemember），此后"推导"这条路径不再发生
   const patch = quotaToRemember(value, cred, NOW)
   assert.equal(patch.dailyQuota, 1680)
   cred.dailyQuota = patch.dailyQuota
   cred.dailyCycleDate = patch.dailyCycleDate
 
+  // 推导那一页已经顺手校准过 α（4 小时窗口从这里起算）→ 紧接着的真读不再开页
   noteUsageSpend(cred.session, { now: NOW + 1000 })
   setDaily(1100)
   await readUsage(cred, { now: NOW + MINUTE, fetcher, maxAgeMs: 0 })
-  assert.equal(count("/api/v1/points/records"), 2, "上限已知后只为校准取一页")
+  assert.equal(count("/api/v1/points/records"), 1, "推导响应复用给校准，4 小时内不再开页")
 
   noteUsageSpend(cred.session, { now: NOW + MINUTE + 1000 })
   assert.equal(
@@ -362,6 +363,12 @@ test("复用推导响应：推导那一轮不为校准再开一页流水，上�
     1100 - 120,
     "α_ledger 来自流水（120），压过差分（100）",
   )
+
+  // 过了 4 小时窗口，且这一轮确实放过聊天 → 才补一页校准
+  noteUsageSpend(cred.session, { now: NOW + 4 * HOUR + MINUTE })
+  setDaily(1000)
+  await readUsage(cred, { now: NOW + 4 * HOUR + MINUTE, fetcher, maxAgeMs: 0 })
+  assert.equal(count("/api/v1/points/records"), 2, "上限已知后校准页是唯一额外请求，且受 4 小时频控")
 })
 
 // ────────────────────────────────────────────────────────────────────
