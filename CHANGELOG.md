@@ -3,6 +3,77 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.11 — 2026-12-22
+
+**发布：整理 GitHub 直装入口，方便他人安装本 fork**
+
+- README 的安装命令改为 `magpie plugin add github:xiaobaozheng/magpie-loomy-auth`，并注明 npm 上的 `@johorion/magpie-loomy-auth` 是上游版。
+- `package.json` 的 `repository`、`homepage`、`bugs` 均指向 `xiaobaozheng/magpie-loomy-auth`。
+- 本版只调整安装入口与元数据，插件行为不变。
+
+## 0.5.8-fork.10 — 2026-12-22
+
+**优化：额度 / 身份 / 团队状态跨重启持久化，并收紧 500 分及以下档位**
+
+- 额度缓存、`personalIdentity`（12 小时）、`teamMode`（10 分钟）按账号指纹写入 `cache.json`；宿主重启后仍在 TTL 内直接复用，消除重启后的 identity + balance + records 冷读风暴。
+- 磁盘只存指纹、时间戳和读数（含额度窗口文案与团队 ID），不存 session / token / 手机号；保留原始 `at`/`until`/`syncedAt`，TTL 与北京业务日校验不变，`clearUsageCache()` / 确认切换团队时同步清除对应磁盘条目。
+- 档位边界由 1000/100 调整为 **1000/500**（时间不变）：剩余 >1000 展示 30 分钟 / 闸 10 分钟；500 < 剩余 ≤ 1000 展示 5 分钟 / 闸 5 分钟；≤500 展示 60 秒 / 每次聊天前现查。
+
+## 0.5.8-fork.9 — 2026-12-22
+
+**优化：给积分查询加统一出站限速，削平冷启动与翻页突发**
+
+- 同一账号的查询串行 + 900ms 最小间隔 + 0~300ms 抖动，再加 20 次/分钟、burst 8 的令牌桶；冷启动一簇 7~9 个 GET 一次放完，超出排队而不是连发。
+- 只作用于积分查询通道；聊天与登录 / 短信 / 微信扫码不受影响；单测注入的 stub fetcher 不排队。
+- 支持 `LOOMY_QUERY_PACING=0` 关闭，及 GAP / JITTER / PER_MIN / BURST 覆盖；空串按默认值回退，不会误关限速或卡成 1 次/分钟。
+- 请求日志改为在真正出站前记账（排队等待不再算作已发送），网络失败仍计入。
+- 限速器自身的异常不再包装成「网络异常」，避免掩盖编程错误。
+
+## 0.5.8-fork.8 — 2026-12-22
+
+**优化：把一次性奖励改成手动开关，并进一步压降查询请求**
+
+- 新增 `自动领取一次性奖励` 开关（默认关）：关闭时新手任务 / 邀请码 / 激活相关的 GET 全部不发出，aside 展示也不拉取；需要领请到 Loomy 客户端手动操作。
+- 开关打开后按账号节流：可领项 8 小时一轮，确认没有可领项则打标记 7 天一轮，失败 30 分钟后重试；失败逐项写入日志并提示手动领取。
+- 邀请激活终态缓存：确认 `activated: true` 后 7 天内不再查 `/points/activation`。
+- 新手任务 aside 缓存对齐领取节奏：成功 8 小时、任务已领完 7 天、失败仍 5 分钟重试。
+- 删除内置的两枚社区兜底邀请码：默认只绑 `invites.json` 里自己攒到的码，避免拿本号去绑别人的码；需要固定码用 `LOOMY_INVITE_CODE` 显式指定。
+- 额度展示与聊天闸继续分档，并修正 `activatedAt` 时间戳被当成「未激活」的终态缓存 bug；`锁住永久积分` 打开时额度闸再收紧到最多 60 秒，兑现「绝不扣永久积分」。
+
+## 0.5.8-fork.7 — 2026-12-21
+
+**优化：把发往 Loomy 的积分查询请求压下来**
+
+- 额度展示缓存按今日剩余自适应：剩余 >1000 分时 10 分钟查一次，临近耗尽仍 60 秒；聊天前的额度闸固定 60 秒，不放松耗尽判定。
+- `readUsage` 增加同 session 在途去重：宿主轮询与聊天请求同时命中过期缓存时只打一套端点。
+- `teamMode.sync` 增加 10 分钟同步窗口：开关没拨动时，宿主每次拉模型不再白打一次 `/user/identity`；拨动开关立即联网。
+- 一次性奖励的节流时间落盘到 `rewards.json`（只存账号指纹 + 时间戳 + 成败，不存 session），宿主重启不再重放领取请求；失败退避 30 分钟。
+- 新手任务窗口为 `null`（已全部领完）时按 6 小时终态缓存；失败仍只缓存 5 分钟。
+
+## 0.5.8-fork.6 — 2026-12-21
+
+**修复：读取开关说明时触发递归栈溢出**
+
+- `auth.options` getter 不再直接调用 `magpie.option`（宿主会经 `optionValue → optionValues → optionsOf` 再读选项，形成无限递归）；用重入标记只取最外层真实开关值，消除 `provider.models: Maximum call stack size exceeded`。
+- 新增回归测试：模拟宿主 `optionValue → optionsOf → options` 调用链。
+
+## 0.5.8-fork.5 — 2026-12-21
+
+**改进：积分查询次数直接显示在开关和账号卡片上**
+
+- `积分查询日志` 开关下方直接显示 `今日 N 次 · 本小时 M 次 · 累计 T 次`（关闭时显示 `已关闭 · 今日已记录 N 次 · 累计 T 次`），Magpie 重新拉取 provider 列表时刷新。
+- 卡片上的 `积分查询请求` 改为纯文本行（`used: null`），不再画成 0% 额度环，直接显示今日/本小时/累计次数；仍是 `aside: true`，不参与路由。
+- stats 文件中的按天/按小时/按类型计数会校验为有限数字，手工改坏时不会出现字符串拼接。
+
+## 0.5.8-fork.4 — 2026-12-21
+
+**新增：积分查询请求的今日/本小时统计与日志开关**
+
+- 卡片新增只读 `积分查询请求` 窗口，显示北京时间今日和本小时实际发往 Loomy 的积分查询次数；`aside: true`，不参与账号路由。
+- 账号设置新增 `积分查询日志` 开关（默认开），关闭后停止写 JSONL/stats 并隐藏统计窗口，重新开启会恢复历史累计。
+- stats 文件新增 `byHour`，JSONL 每条增加 `hour` / `hourTotal`；日志消息同步显示本小时次数。
+- 统计完全在本地聚合，不新增任何 Loomy 请求；判据：`node --test tests/usage-request-log.test.mjs tests/mount.test.mjs`。
+
 ## 0.5.7 — 2026-12-15
 
 **修复：会话被误判过期 / 上游偶发繁忙即冻号 / 多 Agent 突发撞限流**

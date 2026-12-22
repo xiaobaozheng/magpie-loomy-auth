@@ -9,6 +9,8 @@
 
 import { _pure } from "./pure.mjs"
 import { secrets, traceId } from "./crypto.mjs"
+import { recordUsageRequest } from "./usage-request-log.mjs"
+import { createPacer, createRateBudget } from "./pacing.mjs"
 import {
   APP_ID,
   AUTH_ERROR_CODES,
@@ -47,6 +49,51 @@ function integrationHeaders(session) {
   return { token: session, Authorization: `Bearer ${session}`, "user-agent": CLIENT_UA }
 }
 
+// ── 查询类出站节奏（除聊天外的全部 token 端点）──────────────────────────
+//
+// 背景：额度 TTL/缓存只能减少**稳态**轮询，挡不住冷启动、宿主重启、面板刷新、
+// `clearUsageCache()` 之后「同一秒连打 3–10 个 GET」的突发；翻页也会零间隔连发。
+// 上游风控最容易盯的就是这种脚本形态。
+//
+// 这里给所有 `tokenRequest` 加同一套按 session 的节奏器：
+//   ① 串行：同一账号同时只有一个查询在飞；
+//   ② 最小间隔 + 抖动：两次查询之间至少 gapMs（默认 900ms）+ 0~jitterMs；
+//   ③ 每账号令牌桶：perMinute 次/分钟、最多攒 burst 个，削掉短时连发。
+// 聊天请求不经过这里（走 src/chat.mjs 自己的 pacer）。
+//
+// ⚠ 只在**真实 fetch**（即 `fetcher === fetch`）时启用：单测注入的 stub fetcher
+//   不排队，避免每个用例被 900ms 间隔拖慢；`LOOMY_QUERY_PACING=0` 可整体关闭。
+// ⚠ 空串必须回退默认值：`Number("") === 0`，否则 `LOOMY_QUERY_GAP_MS=` 会被当成
+//   0ms（等于关掉限速），而 `LOOMY_QUERY_PER_MIN=` 会变成 1 次/分钟把查询卡死。
+const numOr = (value, fallback) => {
+  if (value === undefined || String(value).trim() === "") return fallback
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+const QUERY_PACING = process.env.LOOMY_QUERY_PACING !== "0"
+const QUERY_GAP_MS = numOr(process.env.LOOMY_QUERY_GAP_MS, 900)
+const QUERY_JITTER_MS = numOr(process.env.LOOMY_QUERY_JITTER_MS, 300)
+const QUERY_PER_MIN = Math.max(1, numOr(process.env.LOOMY_QUERY_PER_MIN, 20))
+// burst 取 8：冷启动那一簇固定 7~9 个 GET（identity×2 + balance + onboarding×2 +
+// activation + invitations），burst 太小会让首屏排队 10 秒以上；8 足够吃掉一簇。
+const QUERY_BURST = Math.max(1, numOr(process.env.LOOMY_QUERY_BURST, 8))
+const queryPace = createPacer({ gapMs: QUERY_GAP_MS, jitterMs: QUERY_JITTER_MS })
+const queryBudget = createRateBudget({ perMinute: QUERY_PER_MIN, burst: QUERY_BURST })
+
+/** 解析后的限速参数（只读，便于单测断言默认值与环境变量回退）。 */
+export const queryPacingConfig = Object.freeze({
+  enabled: QUERY_PACING,
+  gapMs: QUERY_GAP_MS,
+  jitterMs: QUERY_JITTER_MS,
+  perMinute: QUERY_PER_MIN,
+  burst: QUERY_BURST,
+})
+
+/** 这个 fetcher 要不要走查询节奏器（真实 fetch 才走；测试 stub 直接放行）。 */
+export function shouldPaceQuery(fetcher) {
+  return QUERY_PACING && fetcher === fetch
+}
+
 /**
  * 一次业务请求。
  *
@@ -59,17 +106,34 @@ export async function tokenRequest(method, pathAndQuery, session, body, what, fe
   if (body !== undefined) headers["Content-Type"] = "application/json"
   if (body !== undefined) payload = JSON.stringify(body)
 
-  let res
-  try {
-    res = await fetcher(`${INTEGRATION_BASE}${pathAndQuery}`, {
-      method,
-      headers,
-      ...(payload === undefined ? {} : { body: payload }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    })
-  } catch (error) {
-    throw networkError(what, error)
+  // 真正轮到自己出站时才记账：限速排队可能等几秒，提前记会让日志时间早于实际发送，
+  // 统计窗口也会把「还在排队的」算成已发。仍然在 fetch 之前记，网络失败/超时也计入
+  // （那些请求同样已发给上游，风控照样算一次）。缓存命中不会走到这里；写端点由
+  // queryKindFor() 过滤掉。
+  const send = async () => {
+    recordUsageRequest({ method, pathAndQuery, what })
+    // 每次真正发送才创建超时 signal —— 若在排队前创建，等待时间会吃掉 20 秒预算。
+    try {
+      return await fetcher(`${INTEGRATION_BASE}${pathAndQuery}`, {
+        method,
+        headers,
+        ...(payload === undefined ? {} : { body: payload }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      })
+    } catch (error) {
+      throw networkError(what, error)
+    }
   }
+
+  const paceKey = String(session)
+  // 只有 fetch 本身的失败才归为网络错误；节奏器/预算桶的异常原样抛出，
+  // 免得把编程错误伪装成「网络异常」掩盖问题。
+  const res = shouldPaceQuery(fetcher)
+    ? await queryPace(paceKey, async () => {
+        await queryBudget(paceKey)
+        return send()
+      })
+    : await send()
 
   const json = await readJson(res)
   if (!res.ok) {
@@ -163,11 +227,24 @@ export async function fetchBalances(session, fetcher = fetch) {
 
 /** 当前团队由服务端的账号上下文决定，不能从个人钱包或 isInternal 猜。 */
 export async function fetchTeamIdentity(session, fetcher = fetch) {
+  const state = await fetchTeamIdentityState(session, fetcher)
+  return state.kind === "team" ? state.identity : null
+}
+
+/**
+ * 身份读数的三态：明确在团队 / 明确为空串的个人模式 / 字段缺失或畸形。
+ * 只有 `personal` 可以写入个人身份长缓存；`unknown` 沿用旧的个人余额降级，但不缓存。
+ */
+export async function fetchTeamIdentityState(session, fetcher = fetch) {
   const data = await fetchTeamContext(session, fetcher)
-  const id = typeof data.currentTeamId === "string" ? data.currentTeamId.trim() : ""
-  if (!id) return null
+  if (typeof data?.currentTeamId !== "string") return { kind: "unknown" }
+  const id = data.currentTeamId.trim()
+  if (!id) return { kind: "personal" }
   const team = Array.isArray(data.teams) ? data.teams.find((row) => row?.teamId === id) : undefined
-  return { id, name: typeof team?.name === "string" ? team.name.trim() : "" }
+  return {
+    kind: "team",
+    identity: { id, name: typeof team?.name === "string" ? team.name.trim() : "" },
+  }
 }
 
 /** 成员资格与当前身份分开读取；个人模式下仍可有已加入的团队。 */

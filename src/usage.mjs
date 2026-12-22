@@ -26,40 +26,199 @@
 // 不能把一次网络抖动缓存 60 秒、让界面 60 秒都显示「查询失败」。
 
 import { _pure } from "./pure.mjs"
-import { USAGE_CACHE_TTL_MS, USAGE_FAIL_TTL_MS, USAGE_LEAD_POINTS } from "./constants.mjs"
+import {
+  USAGE_CACHE_TTL_MS,
+  USAGE_CACHE_TTL_MID_MS,
+  USAGE_CACHE_TTL_LONG_MS,
+  USAGE_CACHE_LONG_TTL_MIN_POINTS,
+  USAGE_FAIL_TTL_MS,
+  USAGE_LEAD_POINTS,
+  USAGE_GATE_TTL_RICH_MS,
+  USAGE_GATE_TTL_MID_MS,
+  USAGE_GATE_TTL_UNKNOWN_MS,
+  USAGE_GATE_NEAR_POINTS,
+} from "./constants.mjs"
 import { fetchBalances, fetchDailyLedger } from "./api.mjs"
-import { readTeamUsage } from "./team.mjs"
+import { readTeamUsage, clearPersonalIdentityCache } from "./team.mjs"
+import { cacheKey, cacheStorePath, readCacheStore, updateCacheStore } from "./cache-store.mjs"
 
 const { beijingCycleDate, balanceLine, windowsOf } = _pure
 
 const cache = new Map() // session -> { at, value }
+const persistedUsage = new Map() // 指纹 -> { at, value }（cache.json 的 usage 分区）
+let persistedPath
+const cacheSeq = new Map() // session -> 最近一次冷读序号
+const pending = new Map() // session -> 正在进行的冷读 Promise
+let cacheGeneration = 0
+
+function ensurePersistedLoaded(now) {
+  const path = cacheStorePath()
+  if (persistedPath === path) return
+  persistedPath = path
+  persistedUsage.clear()
+  if (!path) return
+  const store = readCacheStore({ path, now })
+  for (const [fp, row] of Object.entries(store.usage)) persistedUsage.set(fp, row)
+}
+
+/** 磁盘上不存手机号 / 账号标签，返回时再从凭据补回来。 */
+function withoutUser(value) {
+  if (!value || typeof value !== "object") return value
+  const { user, ...rest } = value
+  return rest
+}
+
+function withUser(value, credential) {
+  const user = credential?.accountId || credential?.phone
+  if (!user || !value || value.user) return value
+  return { ...value, user }
+}
+
+function persistUsage(fp, at, value) {
+  if (!value || value.error) return
+  updateCacheStore((store) => {
+    store.usage[fp] = { at, value: withoutUser(value) }
+  }, { now: at })
+}
+
+/**
+ * 读不出「今日剩余」时返回 undefined（调用方退回短 TTL）。
+ *
+ * 个人模式只看「今日积分」这一条：永久池不参与耗尽闸，用它算剩余会让
+ * 每日额度已空的号看起来还很富裕。
+ */
+function dailyRemaining(value) {
+  if (!value || value.error) return undefined
+  if (value._team) {
+    const balance = Number.isFinite(value._team.balance) ? value._team.balance : undefined
+    const remaining = Number.isFinite(value._team.remaining) ? value._team.remaining : undefined
+    if (remaining === undefined) return balance
+    if (balance === undefined) return remaining
+    return Math.min(remaining, balance)
+  }
+  const windows = Array.isArray(value.windows) ? value.windows : []
+  const today = windows.find((w) => w?.name === "今日积分")
+  if (!today) return undefined
+  if (Number.isFinite(today.limit) && Number.isFinite(today.amount)) return today.limit - today.amount
+  return undefined
+}
+
+/**
+ * 一条缓存值该保鲜多久：失败 5 秒；剩余充足 30 分钟；不宽裕 5 分钟；见底 60 秒。
+ *
+ * 与聊天闸（`gateMaxAgeMs`）分成两套：展示可以更懒，闸门必须更紧。
+ */
+export function usageCacheTtlMs(value) {
+  if (value?.error) return USAGE_FAIL_TTL_MS
+  const remaining = dailyRemaining(value)
+  if (remaining === undefined) return USAGE_CACHE_TTL_MS
+  if (remaining > USAGE_CACHE_LONG_TTL_MIN_POINTS) return USAGE_CACHE_TTL_LONG_MS
+  if (remaining > USAGE_GATE_NEAR_POINTS) return USAGE_CACHE_TTL_MID_MS
+  return USAGE_CACHE_TTL_MS
+}
+
+/**
+ * 聊天前额度闸允许的最大缓存年龄：按**上一次读数里的剩余量**分档。
+ *
+ * 分档依据是「读数旧了会不会影响判断」，而不是一律 60 秒：
+ * 剩余充足时，10 分钟前的读数照样能说明「还有额度」；
+ * 剩余见底时，60 秒前的读数都不够，必须现查一次。
+ *
+ * 返回 0 表示「不要用缓存」——`readUsage` 里 `now - hit.at < 0` 恒不成立。
+ */
+export function gateMaxAgeMs(value) {
+  const remaining = dailyRemaining(value)
+  if (remaining === undefined) return USAGE_GATE_TTL_UNKNOWN_MS
+  if (remaining > USAGE_CACHE_LONG_TTL_MIN_POINTS) return USAGE_GATE_TTL_RICH_MS
+  if (remaining > USAGE_GATE_NEAR_POINTS) return USAGE_GATE_TTL_MID_MS
+  return 0
+}
+
+/**
+ * 只读缓存，不发请求：给额度闸挑分档用。
+ *
+ * 跨业务日的旧读数直接当作没有 —— 否则零点过后会拿昨天的剩余量决定今天的保鲜期。
+ */
+export function peekUsage(credential, { now = Date.now() } = {}) {
+  const hit = cache.get(credential.session)
+  if (hit && beijingCycleDate(hit.at) === beijingCycleDate(now)) return withUser(hit.value, credential)
+  ensurePersistedLoaded(now)
+  const disk = persistedUsage.get(cacheKey(credential.session))
+  if (!disk || beijingCycleDate(disk.at) !== beijingCycleDate(now)) return undefined
+  return withUser(disk.value, credential)
+}
 
 /**
  * 读一个账号的额度，返回 magpie 的 usage 结果。
  *
  * @param credential credentialOf() 的结果
  * @param now epoch 毫秒（注入以便测试）
+ * @param maxAgeMs 可选的缓存上限（聊天前的额度闸按剩余量分档传入，禁止用长 TTL；
+ *                 「锁住永久积分」开着时调用方会再收紧到最多 60 秒）
  */
-export async function readUsage(credential, { now = Date.now(), fetcher = fetch } = {}) {
+export async function readUsage(credential, { now = Date.now(), fetcher = fetch, maxAgeMs } = {}) {
   const key = credential.session
+  const fp = cacheKey(key)
+  ensurePersistedLoaded(now)
   const hit = cache.get(key)
-  const ttl = hit?.value?.error ? USAGE_FAIL_TTL_MS : USAGE_CACHE_TTL_MS
-  if (hit && beijingCycleDate(hit.at) === beijingCycleDate(now) && now - hit.at < ttl) {
-    return hit.value
+  if (hit && beijingCycleDate(hit.at) === beijingCycleDate(now)) {
+    const ttl = maxAgeMs === undefined
+      ? usageCacheTtlMs(hit.value)
+      : Math.min(usageCacheTtlMs(hit.value), maxAgeMs)
+    const age = now - hit.at
+    if (age >= 0 && age < ttl) return withUser(hit.value, credential)
   }
 
-  let value
-  try {
-    value = await compute(credential, now, fetcher)
-  } catch (error) {
-    value = {
-      error: String(error?.message ?? error).slice(0, 300),
-      windows: [],
-      ...(error?.signIn === "expired" ? { signIn: "expired" } : {}),
+  // 宿主重启后内存为空，但磁盘上的读数仍在 TTL 内 → 直接复用，不再打上游。
+  const disk = persistedUsage.get(fp)
+  if (disk && beijingCycleDate(disk.at) === beijingCycleDate(now)) {
+    const ttl = maxAgeMs === undefined
+      ? usageCacheTtlMs(disk.value)
+      : Math.min(usageCacheTtlMs(disk.value), maxAgeMs)
+    const age = now - disk.at
+    if (age >= 0 && age < ttl) {
+      const value = withUser(disk.value, credential)
+      cache.set(key, { at: disk.at, value })
+      return value
     }
   }
-  cache.set(key, { at: now, value })
-  return value
+
+  // 同一 session 的并发冷读共享同一个请求：tray 轮询与聊天请求同时命中
+  // 过期缓存时，不再各打一整套端点。
+  const inflight = pending.get(key)
+  if (inflight) return inflight
+
+  const generation = cacheGeneration
+  const requestSeq = (cacheSeq.get(key) ?? 0) + 1
+  cacheSeq.set(key, requestSeq)
+  const run = (async () => {
+    let value
+    try {
+      value = await compute(credential, now, fetcher)
+    } catch (error) {
+      value = {
+        error: String(error?.message ?? error).slice(0, 300),
+        windows: [],
+        ...(error?.signIn === "expired" ? { signIn: "expired" } : {}),
+      }
+    }
+    // clearUsageCache() 之后，旧请求既不许回写，也不许被新的调用方复用。
+    if (generation === cacheGeneration && cacheSeq.get(key) === requestSeq) {
+      cache.set(key, { at: now, value })
+      if (!value.error) {
+        const persisted = { at: now, value: withoutUser(value) }
+        persistedUsage.set(fp, persisted)
+        persistUsage(fp, now, value)
+      }
+    }
+    return value
+  })()
+  pending.set(key, run)
+  try {
+    return await run
+  } finally {
+    if (pending.get(key) === run) pending.delete(key)
+  }
 }
 
 async function compute(credential, now, fetcher) {
@@ -164,7 +323,16 @@ export function exhausted(value) {
 }
 
 export function clearUsageCache() {
+  cacheGeneration += 1
   cache.clear()
+  cacheSeq.clear()
+  pending.clear()
+  persistedUsage.clear()
+  persistedPath = cacheStorePath()
+  updateCacheStore((store) => {
+    store.usage = {}
+  })
+  clearPersonalIdentityCache()
 }
 
 /**

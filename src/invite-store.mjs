@@ -92,18 +92,21 @@ export function rememberInviteCodes(codes, { owner = "", path = storePath(), now
 }
 
 /**
- * 兜底邀请码：码库为空（第一次装、或者从没登录过第二个号）时也要有候选。
+ * 兜底邀请码：**默认空**。
  *
- * 取值原则：**只放当前 active 的码**。已用尽（`exhausted` / `usedCount === maxUses`）
- * 的码不要放进来 —— `pickInviteCode()` 会把它挑出来又白跑一次绑定请求。
- * 顺序即优先级：靠前的先被挑中。
+ * 0.5.8-fork.8 起不再内置任何人的码。旧版在这里硬编码了两枚社区码，结果是
+ * 「只登录过一个号」的用户每次检查都会拿自己的号去绑别人的码 —— 双方各得 5000，
+ * 但用户并不知情，而且每次都要多走一轮绑定请求。
  *
- * 换码：改这里，或直接用环境变量 `LOOMY_INVITE_CODE=CODE1,CODE2`（逗号分隔，覆盖本表）。
+ * 现在只使用 `invites.json` 里自己攒到的码（本机登录过的其它账号的码），
+ * 并且 `inviteCandidates()` 会排除本号自己的码，避免自己邀请自己。
+ *
+ * 需要固定绑某一枚码时，用环境变量 `LOOMY_INVITE_CODE=CODE1,CODE2` 显式覆盖。
  */
 export const FALLBACK_INVITE_CODES = Object.freeze(
   String(process.env.LOOMY_INVITE_CODE ?? "").trim()
     ? String(process.env.LOOMY_INVITE_CODE).split(",").map((x) => x.trim().toUpperCase()).filter(Boolean)
-    : ["J2QC44", "V5Y8JE"],
+    : [],
 )
 
 /**

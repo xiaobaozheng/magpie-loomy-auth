@@ -11,6 +11,9 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 import * as entry from "../index.mjs"
 import { _internal } from "../index.mjs"
@@ -74,6 +77,65 @@ test("八个钩子齐全（签到钩子已按用户要求删除）", async () =>
   assert.equal(plugin.provider.id, "loomy")
   assert.ok(plugin.auth.icon?.startsWith("data:image/"), "图标必须内嵌（外部 URL 在 git 源下不渲染）")
   assert.ok(Number.isFinite(plugin.auth.maxConcurrency))
+})
+
+test("积分查询日志开关会出现在设置里，usage 窗口只展示、不参与路由", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "loomy-mount-usage-log-"))
+  const previous = process.env.LOOMY_USAGE_REQUEST_LOG
+  process.env.LOOMY_USAGE_REQUEST_LOG = join(dir, "usage-requests.jsonl")
+  t.after(() => {
+    if (previous === undefined) delete process.env.LOOMY_USAGE_REQUEST_LOG
+    else process.env.LOOMY_USAGE_REQUEST_LOG = previous
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const selected = { usage_request_log: true }
+  const plugin = await LoomyAuthPlugin({
+    client: { app: { log() {} } },
+    magpie: { option: (_provider, key) => selected[key] },
+  })
+  const option = plugin.auth.options.find((item) => item.key === "usage_request_log")
+  assert.equal(option?.default, true)
+  assert.equal(option?.placement, "accounts")
+  assert.match(option?.description ?? "", /^今日 \d+ 次 · 本小时 \d+ 次 · 累计 \d+ 次 · 只统计发往 Loomy 的积分查询$/)
+  assert.match(option?.descriptions?.en ?? "", /^Today \d+ · this hour \d+ · total \d+ · counts only points queries sent to Loomy$/)
+
+  const fetcher = stubFetch([
+    ["/points/balance", () => json({ code: "000000", data: { balance: 5000, dailyBalance: 5000, availableBalance: 5000 } })],
+  ])
+  t.mock.method(globalThis, "fetch", fetcher)
+  const first = await plugin.auth.usage(
+    async () => ({ type: "oauth", access: "S-usage-log-on", dailyQuota: 5000, dailyCycleDate: pure.beijingCycleDate(Date.now()) }),
+    { id: "loomy" },
+  )
+  const window = first.windows.find((item) => item.name === "积分查询请求")
+  assert.equal(window?.aside, true, "统计窗口不能参与路由")
+  assert.equal(window?.used, null, "纯文本行，不能画成 0% 额度环")
+  assert.match(window?.display ?? "", /^今日 [1-9]\d* 次 · 本小时 \d+ 次 · 累计 [1-9]\d* 次$/)
+  const afterOn = plugin.auth.options.find((item) => item.key === "usage_request_log")
+  assert.match(afterOn?.description ?? "", /^今日 [1-9]\d* 次 · 本小时 \d+ 次 · 累计 [1-9]\d* 次/)
+
+  selected.usage_request_log = false
+  const second = await plugin.auth.usage(
+    async () => ({ type: "oauth", access: "S-usage-log-off", dailyQuota: 5000, dailyCycleDate: pure.beijingCycleDate(Date.now()) }),
+    { id: "loomy" },
+  )
+  assert.equal(second.windows.some((item) => item.name === "积分查询请求"), false)
+  const afterOff = plugin.auth.options.find((item) => item.key === "usage_request_log")
+  assert.match(afterOff?.description ?? "", /^已关闭 · 今日已记录 [1-9]\d* 次 · 累计 [1-9]\d* 次$/)
+})
+
+test("选项说明读取宿主开关时不会递归（optionValue → optionsOf → options）", async () => {
+  let plugin
+  const magpie = {
+    option: (_provider, key) => {
+      if (!plugin) return false
+      return plugin.auth.options.some((item) => item.key === key && item.default === true)
+    },
+  }
+  plugin = await LoomyAuthPlugin({ client: {}, magpie })
+  const option = plugin.auth.options.find((item) => item.key === "usage_request_log")
+  assert.match(option?.description ?? "", /^今日 \d+ 次 · 本小时 \d+ 次 · 累计 \d+ 次/)
 })
 
 test("三种纯网络登录方式都在（微信扫码 / 短信 / 粘贴，均不读本机客户端）", async () => {

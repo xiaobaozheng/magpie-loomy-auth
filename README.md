@@ -3,7 +3,7 @@
 把讯飞 Loomy 的模型接进 magpie 的**原生 API Key 体验**：纯网络登录、逐头复刻官方聊天请求、
 不依赖官方客户端、不注入官方系统提示词。
 
-> npm 与 GitHub 两条安装路径都可用。
+> 可从 GitHub 直接安装本 fork。
 > 不要把这里的内容贴到公开仓库/公开文档里。
 
 ## 它和公开版有什么区别
@@ -19,10 +19,11 @@
 ## 安装
 
 ```bash
-magpie plugin add magpie-plugin-loomy-auth          # npm
-magpie plugin add github:Johorion/magpie-loomy-auth  # 或直接跟 git
+magpie plugin add github:xiaobaozheng/magpie-loomy-auth
 magpie plugin list            # 应看到 loomy (讯飞 Loomy (native))
 ```
+
+> npm 上的 `@johorion/magpie-loomy-auth` 是上游版，不包含本 fork 的改动。
 
 ## 登录
 
@@ -65,21 +66,72 @@ magpie plugin list            # 应看到 loomy (讯飞 Loomy (native))
 - 如果你把客户端那整段 soul prompt 抄进了请求，插件会在发送前剥掉（`src/prompt.mjs`），
   避免模型变成「Loomy 办公助手」口吻。
 
-## 一次性奖励自动领取（新手任务 + 邀请码）
+## 一次性奖励领取（新手任务 + 邀请码，手动开关）
 
-插件会在**每次刷新额度（usage）时**，顺带把本号还能领的一次性奖励领掉 —— 新手任务（最多 1 万）
-和邀请码（双方各 +5000，每号仅一次）。全部幂等，按账号 12 小时节流，后台执行，不影响额度刷新。
+新手任务（最多 1 万）和邀请码（双方各 +5000，每号仅一次）都是一次性奖励，检查它们需要额外的
+GET（`onboarding` / `activation` / `invitations`）。为了不让没需求的用户为此付费，**默认关闭**：
 
+- 账号设置里有 `自动领取一次性奖励` 开关（默认关）。关闭时**一个奖励相关请求都不发**，
+  新手任务的 aside 展示也不拉取；需要领就去 Loomy 客户端手动操作。
+- 打开后按账号节流：有可领项 **8 小时**一轮；确认「没有任务、也没有可绑的码」则打标记
+  **7 天**一轮；领取失败 **30 分钟**后重试，并把每一项失败明细（任务名 / 分数 / 上游文案）
+  写进 Magpie 日志，提示到客户端手动领取。
+- 已确认绑定过邀请码（`activated: true`）是终态：**7 天内不再查** `activation`。
+- 节流时间写进 `rewards.json`（同 `invites.json` 目录，可用 `LOOMY_REWARD_STORE` 覆盖），
+  宿主重启不会重放整簇请求。
 - 这**不是签到**：没有签到钩子，卡片上不会出现签到入口。
 - 邀请码库：领取时顺手把自己的码记进本地库（Windows：`%APPDATA%\magpie-plugin-loomy-auth\invites.json`，
   其它平台：`~/.config/magpie-plugin-loomy-auth/invites.json`，可用 `LOOMY_INVITE_STORE` 覆盖路径），
-  新号从库里挑一个不属于自己、且本号还没兑换过的码自动兑换；
+  新号只从库里挑一个不属于自己、且本号还没兑换过的码自动兑换。**不再内置任何社区兜底码**；
+  需要固定绑某一枚码时用 `LOOMY_INVITE_CODE=CODE1,CODE2` 显式指定。
 - 库文件损坏或目录不可写时静默跳过，不影响使用。
+
+## 积分查询请求日志
+
+插件会在真正向 Loomy 发出积分相关查询时记一条日志，用来核对请求量、排查风控：
+
+- Windows：`%APPDATA%\magpie-plugin-loomy-auth\usage-requests.jsonl`
+- 其它平台：`~/.config/magpie-plugin-loomy-auth/usage-requests.jsonl`
+- 同目录的 `usage-request-stats.json` 保存累计总数、按类型、按天和按小时统计
+- 账号设置里有 `积分查询日志` 开关（默认开）；开关下方直接显示
+  `今日 N 次 · 本小时 M 次 · 累计 T 次`，卡片上也会显示一条只读统计
+  `积分查询请求：今日 N 次 · 本小时 M 次 · 累计 T 次`，不会被计入额度或参与路由
+- Magpie 日志里也会出现：`积分查询 +1：个人积分余额（/api/v1/points/balance）· 累计 N 次 · 今日 M 次 · 本小时 K 次`
+
+只统计实际发出的 GET 查询（余额、流水每页、团队余额、团队身份、新手任务、邀请状态/邀请码）；
+缓存命中不算，写端点、模型目录和聊天请求不算。日志不含 session / token。
+关闭开关后不再记录新请求，也不显示统计窗口；重新打开会恢复已有历史累计。
+可用 `LOOMY_USAGE_REQUEST_LOG` 覆盖 JSONL 路径。
+
+## 查询限速（防上游风控）
+
+所有非聊天的积分查询共用一套按账号的出站节奏器，用来削掉「同一秒连打 6~9 个端点」这种脚本形态：
+
+- **串行**：同一账号同时只有一个查询在飞；
+- **最小间隔**：两次查询之间至少 900ms，再加 0~300ms 随机抖动（固定间隔本身就是机器指纹）；
+- **令牌桶**：每账号 20 次/分钟、最多攒 8 个。冷启动那一簇（identity×2 + balance + onboarding×2 + activation + invitations）一次放完，超出的排队等令牌，而不是连发。
+
+只覆盖积分查询通道；聊天请求走 `src/chat.mjs` 自己的节流，登录 / 短信 / 微信扫码不经过这套节奏器。
+单测注入的 stub fetcher 不排队。可用环境变量调整：
+
+- `LOOMY_QUERY_PACING=0` 整体关闭；
+- `LOOMY_QUERY_GAP_MS`（默认 900）、`LOOMY_QUERY_JITTER_MS`（默认 300）、
+  `LOOMY_QUERY_PER_MIN`（默认 20）、`LOOMY_QUERY_BURST`（默认 8）覆盖各档；
+- 变量留空按默认值处理，不会被 `Number("")` 变成 0 而误关限速。
 
 ## 额度
 
 今日池 / 永久池 / 团队池按 magpie 的路由语义上报（见 `docs/internals.md`）。
+额度读数按剩余量分档缓存：剩余 >1000 分时展示轮询 30 分钟一次，500 < 剩余 ≤ 1000 分时 5 分钟一次，
+剩余 ≤500 分退回 60 秒。聊天前的额度闸用同一份分档但更紧：>1000 分容忍 10 分钟旧读数，
+500 < 剩余 ≤ 1000 分容忍 5 分钟，剩余 ≤500 分则每次请求前现查一次。
 插件在聊天前用缓存的额度读数做本地闸，耗尽直接 429，不去撞上游报错。
+
+额度缓存、`personalIdentity`（12 小时）和 `teamMode`（10 分钟）按账号指纹落盘到
+`%APPDATA%\magpie-plugin-loomy-auth\cache.json`（其它平台 `~/.config/magpie-plugin-loomy-auth/cache.json`，
+可用 `LOOMY_CACHE_STORE` 覆盖）：宿主重启后仍在 TTL 内就直接复用，不再重复打
+identity / balance / records。磁盘只存指纹、时间戳与读数（含额度窗口文案与团队 ID，`plan` 文案里可能带团队名），不存 session / token / 手机号；
+原始 `at`/`until`/`syncedAt` 保留，跨业务日与 TTL 校验照旧；`clearUsageCache()` 会同步清除磁盘上的额度与个人身份缓存。
 
 ## 锁住永久积分
 

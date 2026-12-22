@@ -8,7 +8,11 @@ const json = (data) => new Response(JSON.stringify({ code: "000000", data }))
 function setup({ current = "team-example", teams = [{ teamId: "team-example", status: "active" }] } = {}) {
   let selected, failPost = false, ignorePost = false
   const calls = []
-  const controller = createTeamModeController({ readOption: () => selected ?? controller.options()[0]?.default })
+  // 既有用例逐次调用 sync 断言网络行为，TTL 关闭；专门的 TTL 用例单独注入时钟。
+  const controller = createTeamModeController({
+    readOption: () => selected ?? controller.options()[0]?.default,
+    syncTtlMs: 0,
+  })
   const fetcher = async (url, init) => {
     const path = new URL(url).pathname
     calls.push({ path, method: init.method, body: init.body })
@@ -66,6 +70,7 @@ test("首次 sync 绝不下发切换：宿主此时还没声明开关，读到�
 test("团队切个人再切团队，直接调用官方接口并查身份确认", async () => {
   const s = setup()
   await s.controller.sync(credential(), s.fetcher)
+  s.controller.options()
   s.selected = false
   assert.equal(await s.controller.sync(credential(), s.fetcher), true)
   assert.equal(s.current, "")
@@ -104,8 +109,11 @@ test("退出团队隐藏设置，查询失败保留已知成员状态", async ()
 })
 test("多个团队优先当前团队；切个人再切团队仍选同一个", async () => {
   const s = setup({ current: "second", teams: [{ teamId: "first", status: "active" }, { teamId: "second", status: "active" }] })
+  await s.controller.sync(credential(), s.fetcher)
+  s.controller.options()
   s.selected = false
   await s.controller.sync(credential(), s.fetcher)
+  assert.equal(s.current, "")
   s.selected = true
   await s.controller.sync(credential(), s.fetcher)
   assert.equal(s.current, "second")
@@ -113,6 +121,7 @@ test("多个团队优先当前团队；切个人再切团队仍选同一个", as
 test("服务端未切成功报错；响应断开后可重试", async () => {
   const s = setup()
   await s.controller.sync(credential(), s.fetcher) // 基线：首次 sync 只记录，不下发
+  s.controller.options()
   s.selected = false
   s.ignorePost = true
   await assert.rejects(s.controller.sync(credential(), s.fetcher), /未生效/)
@@ -125,6 +134,8 @@ test("服务端未切成功报错；响应断开后可重试", async () => {
 })
 test("同账号并发刷新不重复切换；客户端自行切换会使额度缓存失效", async () => {
   const s = setup()
+  await s.controller.sync(credential(), s.fetcher)
+  s.controller.options()
   s.selected = false
   await Promise.all([s.controller.sync(credential(), s.fetcher), s.controller.sync(credential(), s.fetcher)])
   assert.equal(s.calls.filter(c => c.method === "POST").length, 1)
@@ -135,14 +146,71 @@ test("同账号并发刷新不重复切换；客户端自行切换会使额度�
 })
 test("多账号隔离团队目标", async () => {
   const s = setup()
-  s.selected = false
   await s.controller.sync(credential("one"), s.fetcher) // 账号一基线（只记录）
+  s.controller.options()
+  s.selected = false
   s.current = ""
   s.teams = [{ teamId: "other", status: "active" }]
   await s.controller.sync(credential("two"), s.fetcher) // 账号二基线：记住自己的目标 other
   s.selected = true
   await s.controller.sync(credential("two"), s.fetcher) // 只有账号二被拨到团队
   assert.equal(s.current, "other")
+})
+
+test("开关未变化时 TTL 内不再打 identity，到期后重新同步", async () => {
+  let now = 1_000_000
+  let selected = true
+  const calls = []
+  const controller = createTeamModeController({
+    readOption: () => selected,
+    now: () => now,
+    syncTtlMs: 10 * 60_000,
+  })
+  const fetcher = async (url) => {
+    const path = new URL(url).pathname
+    calls.push(path)
+    return json({ currentTeamId: "team-example", teams: [{ teamId: "team-example", status: "active" }] })
+  }
+  const cred = credential()
+
+  await controller.sync(cred, fetcher)
+  assert.equal(calls.length, 1, "首次观察必须联网")
+
+  await controller.sync(cred, fetcher)
+  assert.equal(calls.length, 1, "TTL 内开关未变 => 跳过")
+
+  now += 10 * 60_000
+  await controller.sync(cred, fetcher)
+  assert.equal(calls.length, 2, "TTL 到期重新同步")
+})
+
+test("用户拨动开关时不受 TTL 限制，立刻联网下发", async () => {
+  let now = 1_000_000
+  let selected = true
+  let current = "team-example"
+  const calls = []
+  const controller = createTeamModeController({
+    readOption: () => selected,
+    now: () => now,
+    syncTtlMs: 60 * 60_000,
+  })
+  const fetcher = async (url, init) => {
+    const path = new URL(url).pathname
+    calls.push(`${init.method} ${path}`)
+    if (path.endsWith("/identity")) {
+      return json({ currentTeamId: current, teams: [{ teamId: "team-example", status: "active" }] })
+    }
+    current = JSON.parse(init.body).teamId ?? ""
+    return json({})
+  }
+  const cred = credential()
+
+  await controller.sync(cred, fetcher)
+  controller.options()
+  selected = false
+  assert.equal(await controller.sync(cred, fetcher), true)
+  assert.equal(current, "")
+  assert.equal(calls.filter((c) => c.startsWith("POST")).length, 1)
 })
 test("旧宿主隐藏设置（无 magpie → options 为空）", async () => {
   const p = await LoomyAuthPlugin({})

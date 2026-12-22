@@ -83,10 +83,13 @@ test("只存 code 的旧条目按 status 空串处理，仍然可用", async () 
   assert.equal(picked?.code, "LEGACY", "status 缺省为空串时视为可用, 与 pickInviteCode 判据一致")
 })
 
-test("码库为空时用兜底码（第一次装也有候选）", () => {
+test("默认不再内置兜底码：空库 + 默认 fallback = 无候选", () => {
   const path = tmp()
-  const cands = inviteCandidates(A, { path })
-  assert.ok(cands.length >= 1, "空库必须还有兜底候选")
+  // 0.5.8-fork.8 起不再硬编码任何社区码：只绑自己码库里的码。
+  assert.deepEqual(inviteCandidates(A, { path }), [], "空库默认不给候选，避免拿本号去绑别人的码")
+  // 显式兜底仍然可用（第一次装想要候选就自己给码）
+  const cands = inviteCandidates(A, { path, fallback: ["OWN001"] })
+  assert.ok(cands.length >= 1, "显式兜底仍能提供候选")
   assert.deepEqual(cands.map((c) => c.status), cands.map(() => "active"))
   assert.equal(cands[0].maxUses, 0, "maxUses=0 表示不设上限，交给服务端裁决")
 })

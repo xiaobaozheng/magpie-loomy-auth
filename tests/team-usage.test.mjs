@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import { LoomyAuthPlugin } from "../index.mjs"
 import { readUsage, publicUsage, quotaToRemember, exhausted, clearUsageCache } from "../src/usage.mjs"
 import { chatFetch } from "../src/chat.mjs"
+import { PERSONAL_IDENTITY_TTL_MS, USAGE_CACHE_TTL_LONG_MS, USAGE_CACHE_TTL_MID_MS } from "../src/constants.mjs"
 
 const NOW = Date.parse("2026-11-23T10:00:00+08:00")
 const TODAY = "2026-11-23"
@@ -235,7 +236,7 @@ test("身份网络失败只缓存 5 秒，恢复后重新查团队，不静默�
   assert.equal(calls.length, 3)
 })
 
-test("成功缓存有界，过期后跟随服务端切换为个人模式", async () => {
+test("剩余充足用长 TTL，到期后跟随服务端切换为个人模式", async () => {
   let inTeam = true
   const { fetcher, calls } = stub({ "/api/v1/user/identity": () => json(inTeam ? identity : { currentTeamId: "" }) })
   const cred = credential()
@@ -243,7 +244,9 @@ test("成功缓存有界，过期后跟随服务端切换为个人模式", async
   inTeam = false
   assert.equal((await readUsage(cred, { now: NOW + 1000, fetcher })).plan, "团队 · 示例团队")
   assert.equal(calls.length, 2)
-  const personal = await readUsage(cred, { now: NOW + 60001, fetcher })
+  assert.equal((await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS - 1, fetcher })).plan, "团队 · 示例团队")
+  assert.equal(calls.length, 2, "团队每日剩余 36800，长 TTL 内不重查")
+  const personal = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS, fetcher })
   assert.equal(personal.plan, "个人")
   assert.equal(personal.balance, "0 积分")
 })
@@ -275,4 +278,212 @@ test("宿主 usage 不附加个人新手任务窗口，也不把内部团队字�
   assert.equal("_team" in value, false)
   assert.equal("_quota" in value, false)
   assert.equal(calls.length, 2)
+})
+
+test("已知个人模式在有效期内冷读只查余额，过期后重查身份并跟随切到团队", async () => {
+  let inTeam = false
+  const { fetcher, calls } = stub({
+    "/api/v1/user/identity": () => json(inTeam ? identity : { currentTeamId: "" }),
+    "/api/v1/points/balance": () => json({ balance: 1500, dailyBalance: 500, availableBalance: 2000 }),
+  })
+  const cred = credential()
+  const personal = await readUsage(cred, { now: NOW, fetcher })
+  assert.equal(personal.plan, "个人")
+  assert.equal(personal.balance, "2000 积分")
+  assert.deepEqual(calls.map((c) => c.path), ["/api/v1/user/identity", "/api/v1/points/balance"])
+
+  const cached = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_MID_MS, fetcher })
+  assert.equal(cached.plan, "个人")
+  assert.deepEqual(calls.map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/points/balance",
+    "/api/v1/points/balance",
+  ])
+
+  inTeam = true
+  const stillPersonal = await readUsage(cred, { now: NOW + PERSONAL_IDENTITY_TTL_MS - 60_001, fetcher })
+  assert.equal(stillPersonal.plan, "个人")
+  assert.equal(calls.length, 4)
+  assert.equal(calls[3].path, "/api/v1/points/balance")
+
+  // 个人身份 12h 到期后，还要等展示缓存（剩余 500 → 5 分钟档）过期才会真正重读。
+  const team = await readUsage(cred, { now: NOW + PERSONAL_IDENTITY_TTL_MS + USAGE_CACHE_TTL_MID_MS, fetcher })
+  assert.equal(team.plan, "团队 · 示例团队")
+  assert.deepEqual(calls.slice(4).map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/team-points/balance",
+  ])
+})
+
+test("身份查询失败不缓存成个人模式，恢复后重新查身份", async () => {
+  let failed = true
+  const { fetcher, calls } = stub({
+    "/api/v1/user/identity": () => {
+      if (failed) throw new Error("network unavailable")
+      return json({ currentTeamId: "" })
+    },
+    "/api/v1/points/balance": () => json({ balance: 1500, dailyBalance: 500, availableBalance: 2000 }),
+  })
+  const cred = credential()
+  const first = await readUsage(cred, { now: NOW, fetcher })
+  assert.ok(first.error)
+  assert.deepEqual(calls.map((c) => c.path), ["/api/v1/user/identity"])
+
+  failed = false
+  const second = await readUsage(cred, { now: NOW + 5001, fetcher })
+  assert.equal(second.plan, "个人")
+  assert.deepEqual(calls.map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/user/identity",
+    "/api/v1/points/balance",
+  ])
+})
+
+test("身份响应缺少 currentTeamId 不写入个人缓存，下次冷读仍重查身份", async () => {
+  let malformed = true
+  const { fetcher, calls } = stub({
+    "/api/v1/user/identity": () => json(malformed ? {} : identity),
+    "/api/v1/points/balance": () => json({ balance: 1500, dailyBalance: 500, availableBalance: 2000 }),
+  })
+  const cred = credential()
+  assert.equal((await readUsage(cred, { now: NOW, fetcher })).plan, "个人")
+  malformed = false
+  const next = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_MID_MS, fetcher })
+  assert.equal(next.plan, "团队 · 示例团队")
+  assert.deepEqual(calls.map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/points/balance",
+    "/api/v1/user/identity",
+    "/api/v1/team-points/balance",
+  ])
+})
+
+test("个人身份缓存按 session 隔离，清 usage 缓存时一并失效", async () => {
+  const personal = stub({
+    "/api/v1/user/identity": () => json({ currentTeamId: "" }),
+    "/api/v1/points/balance": () => json({ balance: 1500, dailyBalance: 500, availableBalance: 2000 }),
+  })
+  const team = stub()
+  const credA = credential()
+  const credB = credential()
+  assert.equal((await readUsage(credA, { now: NOW, fetcher: personal.fetcher })).plan, "个人")
+  assert.equal((await readUsage(credB, { now: NOW, fetcher: team.fetcher })).plan, "团队 · 示例团队")
+  assert.deepEqual(personal.calls.map((c) => c.path), ["/api/v1/user/identity", "/api/v1/points/balance"])
+  assert.deepEqual(team.calls.map((c) => c.path), ["/api/v1/user/identity", "/api/v1/team-points/balance"])
+
+  clearUsageCache()
+  assert.equal((await readUsage(credA, { now: NOW + 1000, fetcher: personal.fetcher })).plan, "个人")
+  assert.deepEqual(personal.calls.map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/points/balance",
+    "/api/v1/user/identity",
+    "/api/v1/points/balance",
+  ])
+})
+
+test("清缓存后在途的个人身份与 usage 结果都不回写，下一次冷读仍重查身份", async () => {
+  let resolveFirstIdentity
+  let identityCalls = 0
+  const { fetcher, calls } = stub({
+    "/api/v1/user/identity": () => {
+      identityCalls += 1
+      if (identityCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirstIdentity = resolve
+        })
+      }
+      return json(identity)
+    },
+    "/api/v1/points/balance": () => json({ balance: 1500, dailyBalance: 500, availableBalance: 2000 }),
+  })
+  const cred = credential()
+  const inFlight = readUsage(cred, { now: NOW, fetcher })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls.length, 1)
+
+  clearUsageCache()
+  resolveFirstIdentity(json({ currentTeamId: "" }))
+  assert.equal((await inFlight).plan, "个人")
+
+  const next = await readUsage(cred, { now: NOW + 1000, fetcher })
+  assert.equal(next.plan, "团队 · 示例团队")
+  assert.deepEqual(calls.map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/points/balance",
+    "/api/v1/user/identity",
+    "/api/v1/team-points/balance",
+  ])
+})
+
+test("同一 session 并发乱序：较早的个人结果不覆盖较新的团队结果", async () => {
+  let resolveFirstIdentity
+  let identityCalls = 0
+  const { fetcher, calls } = stub({
+    "/api/v1/user/identity": () => {
+      identityCalls += 1
+      if (identityCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirstIdentity = resolve
+        })
+      }
+      return json(identity)
+    },
+    "/api/v1/points/balance": () => json({ balance: 1500, dailyBalance: 500, availableBalance: 2000 }),
+  })
+  const cred = credential()
+  const first = readUsage(cred, { now: NOW, fetcher })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls.length, 1)
+
+  // 清缓存让第二次冷读绕过在途请求，模拟「更新的一轮先完成」。
+  clearUsageCache()
+  const second = await readUsage(cred, { now: NOW + 1000, fetcher })
+  assert.equal(second.plan, "团队 · 示例团队")
+  resolveFirstIdentity(json({ currentTeamId: "" }))
+  assert.equal((await first).plan, "个人")
+
+  const cached = await readUsage(cred, { now: NOW + 2000, fetcher })
+  assert.equal(cached.plan, "团队 · 示例团队")
+  assert.equal(calls.length, 4)
+  const expired = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS + 2000, fetcher })
+  assert.equal(expired.plan, "团队 · 示例团队")
+  assert.deepEqual(calls.slice(4).map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/team-points/balance",
+  ])
+})
+
+test("余额请求在途时清 usage 缓存，旧请求完成后不回填 60 秒缓存", async () => {
+  let balanceCalls = 0
+  let resolveSlowBalance
+  const { fetcher, calls } = stub({
+    "/api/v1/user/identity": () => json({ currentTeamId: "" }),
+    "/api/v1/points/balance": () => {
+      balanceCalls += 1
+      if (balanceCalls === 1) return json({ balance: 1000, dailyBalance: 0, availableBalance: 1000 })
+      if (balanceCalls === 2) {
+        return new Promise((resolve) => {
+          resolveSlowBalance = resolve
+        })
+      }
+      return json({ balance: 3000, dailyBalance: 0, availableBalance: 3000 })
+    },
+  })
+  const cred = credential()
+  assert.equal((await readUsage(cred, { now: NOW, fetcher })).balance, "1000 积分")
+  const slow = readUsage(cred, { now: NOW + 60_001, fetcher })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls.length, 3)
+
+  clearUsageCache()
+  resolveSlowBalance(json({ balance: 2000, dailyBalance: 0, availableBalance: 2000 }))
+  assert.equal((await slow).balance, "2000 积分")
+
+  const fresh = await readUsage(cred, { now: NOW + 60_002, fetcher })
+  assert.equal(fresh.plan, "个人")
+  assert.equal(fresh.balance, "3000 积分")
+  assert.deepEqual(calls.slice(3).map((c) => c.path), [
+    "/api/v1/user/identity",
+    "/api/v1/points/balance",
+  ])
 })
