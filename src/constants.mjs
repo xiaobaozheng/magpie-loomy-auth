@@ -126,6 +126,16 @@ export const USAGE_LEAD_POINTS = 1
 export const LEDGER_PAGE_SIZE = 50
 export const LEDGER_MAX_PAGES = 6
 
+/**
+ * 查询通道被上游限流后的冷却（`src/api.mjs` 的 `tokenRequest`）。
+ *
+ * 90 秒是实测出来的下限：撞 429 到恢复要 **83 秒**（见 `src/pacing.mjs` 顶部的
+ * 压测实录），给短了等于白撞一次。之后按 90s × 2^n 翻倍，20 分钟封顶 ——
+ * 上游的惩罚窗口本身就长，次数多了再按 90 秒重试只是继续惹它。
+ */
+export const QUERY_COOLDOWN_BASE_MS = 90_000
+export const QUERY_COOLDOWN_MAX_MS = 20 * 60_000
+
 export const SUCCESS_CODE = "000000"
 /** 登录态失效的业务码（上游部分错误是 HTTP 200 + 信封 code）。 */
 export const AUTH_ERROR_CODES = ["020002", "100002"]
