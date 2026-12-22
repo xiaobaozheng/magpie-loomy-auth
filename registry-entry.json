@@ -1,5 +1,5 @@
 {
-  "package": "@johorion/magpie-loomy-auth",
+  "package": "@feise/magpie-loomy-auth",
   "name": "讯飞 Loomy",
   "providers": [
     "loomy"

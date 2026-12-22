@@ -62,7 +62,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 11 | 想「锁住永久积分」、一分都不许烧 | 0.4.0 已实现开关 `lock_permanent`（默认关）。旧观点「不需要，永久池 aside 就够」只保证**优先不烧**、不保证**绝不烧** —— 上游今日额度用完后会**静默扣永久积分**。开启后 `chatFetch` 用 `dailyExhausted`（只看今日额度）本地拦 429，不再发上游。判据：`node --test tests/lock.test.mjs` | CHANGELOG 0.4.0 · `src/usage.mjs` `dailyExhausted` · `src/chat.mjs` |
 | 12 | `magpie plugin add xxx.tgz` 装不上 | 它把 tgz 当 JS 模块 `import()`；本地包走 `plugins.json` + `plugins/package.json` 登记 | internals 从本地 tgz 安装 |
 | 13 | 改了代码重装，行为没变 | 同版本号重打包命中 bun 缓存 —— 必须 bump `version`；另外「装完要不要重启」实测**不必需**，但触发机制未查明 | internals 从本地 tgz 安装 |
-| 14 | npm 上装到了别人的包 | 本仓库 **npm 包名 ≠ 仓库名**：npm 是 `magpie-plugin-loomy-auth`，仓库是 `magpie-loomy-auth`。加 `-plugin-` 段就是为了避开撞名 | internals 从本地 tgz 安装 |
+| 14 | npm 上装到了别人的包 | 本仓库 **npm 包名 ≠ 仓库名**：npm 是 `@feise/magpie-loomy-auth`，仓库是 `magpie-loomy-auth`。用 `@feise` 作用域避开与上游 `@johorion/magpie-loomy-auth` 撞名 | internals 从本地 tgz 安装 |
 | 15 | 卡片标题 / 源码按钮不对 | `registry-entry.json` 的 `package` 必须与 **npm 包名**（`publish-npm.mjs` 的 `PUBLISH_AS`）一字不差；`name` 才是市场显示名（`<中文> <English>`）；插件不写 magpie 的市场缓存 | internals 从本地 tgz 安装 |
 | 16 | 长对话里某个号回 `400 内容太长了，请精简输入或开启新对话`，**整轮会话直接失败**，组里其它号一次没被问 | magpie 的 `tooLongRe`（`internal/gateway/gateway.go:7484`）中文只认 `上下文(长度)?(超\|过长)` 与 `超(过\|出)(了)?(模型)?(的)?(最大)?上下文` —— 这条文案一个「上下文」都没有 ⇒ `overflowed()` 为假 ⇒ 不换号、不 rest，把 400 摔给客户端。本插件在 `chatFetch` 里改写成 `上下文超出长度限制`（只换文案，状态码与其余字段原样）。**根因在别处**：`Johorion/magpie#3654` —— 同一个模型在组内/组外报的 `contextWindow` 不同，agent 看见数字变了就把整个历史重新组装一次，一次请求带两份历史（实测 msgs 558→1175、字符 6.4×）。判据：`node tests/too-long.test.mjs` | CHANGELOG 0.1.19 · `src/chat.mjs` · magpie#3654 |
 | 17 | **上游偶发或固定回 403 `TM.00000001`（文案是「网络繁忙，请稍后重试」），重试和换账号都没用**；或者某个 provider 换到新网络 / 新账号后就不通 | 每个打上游的 `fetch` 都**显式**带 `User-Agent`，值是**该服务官方客户端**的 UA —— 绝不写 `<包名>/<版本号>`，也绝不让宿主的 `magpie/<version>` 透传（插件不设 UA 时它就这么上去）。官方是网页就用完整 Chrome UA；有 App / CLI 客户端就用那个客户端的 UA。判据：`node scripts/check-ua.mjs` 退出 0（模板坑表第 38 条） | README「3. User-Agent 常常是硬校验」· `scripts/check-ua.mjs` |
@@ -87,8 +87,8 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 团队上限不能写回个人 `dailyQuota`。详见 internals「团队身份、共享池与成员每日额度」。
 
 ```bash
-# 合规检查（脚手架里的脚本，指到本仓库）
-node ../magpie-plugin-scaffold/scripts/check.mjs .
+# 合规检查（仓库自带脚本）
+node scripts/check.mjs .
 
 # 语义测试（usage / 签到 outcome 那几条规则在这儿锁着）
 node tests/semantics.test.mjs
@@ -96,7 +96,7 @@ node tests/semantics.test.mjs
 # 打包面预演
 npm pack --dry-run
 
-# 发布（包内 name 是 ASCII slug magpie-plugin-loomy-auth；显示名在 magpie.name）
+# 发布（npm 包名 @feise/magpie-loomy-auth；显示名在 magpie.name）
 npm run publish:npm
 
 # Release：本仓库有 release.yml，推 tag 后 workflow 自动建（不用手工 POST）
@@ -111,7 +111,7 @@ git tag v0.1.16 && git push origin v0.1.16
 **门 1 · 代码交付**
 
 ```
-□ node ../magpie-plugin-scaffold/scripts/check.mjs . 退出码 = 0
+□ node scripts/check.mjs . 退出码 = 0
 □ node tests/semantics.test.mjs 全绿（usage 语义不能靠眼睛看）
 □ CHECKLIST.md 的 A 表全勾
 ```
@@ -120,7 +120,7 @@ git tag v0.1.16 && git push origin v0.1.16
 
 ```
 □ CHECKLIST.md 的 B 表全勾（七步）
-□ 四条验证：npm view magpie-plugin-loomy-auth version / tarball 内容 /
+□ 四条验证：npm view @feise/magpie-loomy-auth version / tarball 内容 /
             magpie plugin list / Release 在
 ```
 

@@ -1,6 +1,6 @@
 # CHECKLIST —— 两张表，两个交付门
 
-> 给 `magpie-plugin-loomy-auth`。`scripts/check.mjs`（在脚手架仓库里）只查**能自动查的那部分**；
+> 给 `@feise/magpie-loomy-auth`。`scripts/check.mjs` 只查**能自动查的那部分**；
 > 下面这些查不到，但漏了照样出事，而且通常**不报错**。
 >
 > 逐条勾，勾不上就是还没好。
@@ -51,13 +51,13 @@
       出处：internals 从本地 tgz 安装
 
 □ 11. registry-entry.json 的 package 与 **npm 包名**一字不差
-      判据：package 是 magpie-plugin-loomy-auth；name 是显示名「讯飞 Loomy Free」
+      判据：package 是 @feise/magpie-loomy-auth；name 是显示名「讯飞 Loomy」
       出处：同上
 
 □ 12. node tests/semantics.test.mjs 全绿
       判据：usage 与 outcome 的语义锁没被破坏
 
-□ 13. node ../magpie-plugin-scaffold/scripts/check.mjs . 退出码 = 0
+□ 13. node scripts/check.mjs . 退出码 = 0
 
 □ 14. 出站 User-Agent 是官方客户端 UA，不是我们自己的产品名
       判据：node scripts/check-ua.mjs . 退出码 = 0；
@@ -89,13 +89,13 @@
 □ 第 3 步 · 提交并推功能分支（不是 main）
 □ 第 4 步 · PR 的 rules 全绿后合并（禁止直接推 main）
 □ 第 5 步 · npm run publish:npm
-      判据：npm view magpie-plugin-loomy-auth version 等于当前 package.json 的 version
+      判据：npm view @feise/magpie-loomy-auth version 等于当前 package.json 的 version
 □ 第 6 步 · tag + Release
       命令：git tag v<version> && git push origin v<version>
       本仓库**有** .github/workflows/release.yml ⇒ 推 tag 后 workflow 自动建，不用手工 POST
       判据：约 1 分钟后 GET /releases/tags/v<version> 为 200
 □ 第 7 步 · 四条验证
-      ① npm view magpie-plugin-loomy-auth version
+      ① npm view @feise/magpie-loomy-auth version
       ② 下载 dist.tarball 解包看内容（不只看版本号）
       ③ magpie plugin list
       ④ GET /releases/tags/v<version>  → 200 且 draft=false

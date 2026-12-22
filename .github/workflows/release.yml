@@ -50,9 +50,10 @@ jobs:
             exit 1
           fi
 
-      - name: 发布前测试与打包清单
+      - name: 发布前检查、测试与打包清单
         run: |
           set -euo pipefail
+          node scripts/check.mjs .
           npm test
           npm pack --dry-run
 
@@ -110,15 +111,15 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      - name: 升级 npm（Trusted Publishing 需要 npm ≥ 11.5.1）
+        run: npm install -g npm@latest
       - name: Publish
         env:
+          # 优先使用 npm Trusted Publishing（OIDC，无需长期 token）；
+          # 如果仓库配置了 NPM_TOKEN secret，则作为回退。
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error title=NPM_TOKEN 未配置::在仓库 Settings → Secrets and variables → Actions 加 NPM_TOKEN"
-            exit 1
-          fi
           VERSION=$(node -p "require('./package.json').version")
           NPM_NAME=$(node -p "require('./package.json').name")
           # 本地发布可能已经发过同一版；tag 推上来后 CI 再发会 E409。

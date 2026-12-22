@@ -3,12 +3,11 @@
 把讯飞 Loomy 的模型接进 magpie 的**原生 API Key 体验**：纯网络登录、逐头复刻官方聊天请求、
 不依赖官方客户端、不注入官方系统提示词。
 
-> 可从 GitHub 直接安装本 fork。
-> 不要把这里的内容贴到公开仓库/公开文档里。
+> 可从 npm 安装本 fork：`magpie plugin add @feise/magpie-loomy-auth`。
 
 ## 它和公开版有什么区别
 
-| | 公开版 `magpie-loomy-auth` | 本仓库 `magpie-plugin-loomy-auth` |
+| | 公开版 `magpie-loomy-auth` | 本仓库 `@feise/magpie-loomy-auth` |
 |---|---|---|
 | 登录 | 三种：读本机客户端 / 短信 / 粘贴 | 两种：**短信 / 粘贴**（不读本机任何文件） |
 | 官方客户端 | 可从中导入登录态 | **完全不依赖**，装了也不用 |
@@ -19,11 +18,16 @@
 ## 安装
 
 ```bash
-magpie plugin add github:xiaobaozheng/magpie-loomy-auth
+# 从 npm
+magpie plugin add @feise/magpie-loomy-auth
+
+# 从仓库源码
+magpie plugin add github:wengchengjian/magpie-loomy-auth
+
 magpie plugin list            # 应看到 loomy (讯飞 Loomy (native))
 ```
 
-> npm 上的 `@johorion/magpie-loomy-auth` 是上游版，不包含本 fork 的改动。
+> npm 上的 `@johorion/magpie-loomy-auth` 是上游版，不包含本 fork 的改动；本 fork 发布为 `@feise/magpie-loomy-auth`。
 
 ## 登录
 

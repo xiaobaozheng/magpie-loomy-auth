@@ -10,7 +10,7 @@ import fs from "node:fs"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
 
-const PUBLISH_AS = "@johorion/magpie-loomy-auth"
+const PUBLISH_AS = "@feise/magpie-loomy-auth"
 
 const FILE = fileURLToPath(new URL("./package.json", import.meta.url))
 const orig = fs.readFileSync(FILE, "utf8")
@@ -23,7 +23,7 @@ if (renamed) {
 }
 
 try {
-  const r = spawnSync(process.argv[2] || "npm publish --access public", {
+  const r = spawnSync(process.argv[2] || "npm publish --access public --tag latest", {
     shell: true,
     encoding: "utf8",
   })

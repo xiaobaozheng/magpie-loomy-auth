@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.8-fork.12 — 2026-12-22
+
+**发布：npm 包名改为 `@feise/magpie-loomy-auth`，并接入 GitHub Actions 自动发布**
+
+- npm 包名改为 `@feise/magpie-loomy-auth`，避开上游 `@johorion/magpie-loomy-auth` 撞名。
+- 推 `v*` tag 后由 GitHub Actions 自动测试、建 Release 并发布 npm；支持 npm Trusted Publishing（OIDC），预发布版本显式使用 `latest` tag。
+- 仓库自带 `scripts/check.mjs`，CI 不再依赖外部脚手架仓库。
+- `package.json` 的 `repository`、`homepage`、`bugs` 指向 `wengchengjian/magpie-loomy-auth`。
+
 ## 0.5.8-fork.11 — 2026-12-22
 
 **发布：整理 GitHub 直装入口，方便他人安装本 fork**
