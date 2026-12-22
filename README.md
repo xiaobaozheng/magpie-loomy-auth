@@ -22,7 +22,7 @@
 magpie plugin add @feise/magpie-loomy-auth
 
 # 从仓库源码
-magpie plugin add github:wengchengjian/magpie-loomy-auth
+magpie plugin add github:xiaobaozheng/magpie-loomy-auth
 
 magpie plugin list            # 应看到 loomy (讯飞 Loomy (native))
 ```

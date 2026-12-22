@@ -3,14 +3,34 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
-## 0.5.8-fork.12 — 2026-12-22
+## 0.5.8-fork.13 — 2026-12-22
 
-**发布：npm 包名改为 `@feise/magpie-loomy-auth`，并接入 GitHub Actions 自动发布**
+**发布：npm 包名改为 `@feise/magpie-loomy-auth`，接入 GitHub Actions 自动发布，并合并上游 0.5.8-fork.12 的查询优化**
 
 - npm 包名改为 `@feise/magpie-loomy-auth`，避开上游 `@johorion/magpie-loomy-auth` 撞名。
 - 推 `v*` tag 后由 GitHub Actions 自动测试、建 Release 并发布 npm；支持 npm Trusted Publishing（OIDC），预发布版本显式使用 `latest` tag。
 - 仓库自带 `scripts/check.mjs`，CI 不再依赖外部脚手架仓库。
-- `package.json` 的 `repository`、`homepage`、`bugs` 指向 `wengchengjian/magpie-loomy-auth`。
+- `package.json` 的 `repository`、`homepage`、`bugs` 指向 `xiaobaozheng/magpie-loomy-auth`。
+- 合并上游 0.5.8-fork.12 的积分查询本地推算 / 长缓存 / 冷却优化。
+
+## 0.5.8-fork.12 — 2026-12-22
+
+**优化：积分查询从「定时轮询」改成「本地推算 + 长缓存」，并给查询通道补上限流冷却**
+
+- 身份读数改成三态共享缓存（`src/identity.mjs`）：`teams: []` 落盘 **7 天**、有团队 **24 小时**、
+  字段缺失不缓存；拨「积分账户」开关 / 手动刷新 / 401 / 团队读数不一致时立即重查。
+  删掉 `team-mode.sync` 每 10 分钟一次的定时查询，纯个人号不再反复问「我加入团队了吗」；
+  冷启动一簇里的 `identity×2` 合并成 1 次。
+- 聊天前额度闸改为本地推算：`估算剩余 = 上次真读 − 放行聊天数 × α`，`α = max(差分EMA, 流水p75)`。
+  见底的号不再「每条聊天前现查」；真读只剩跨 1000/500/100、超 2 小时、上游 400、业务日滚过、手动刷新五种。
+  流水校准页 4 小时最多取一次，且与推导共用同一次响应。
+- 「锁住永久积分」改用独立常量 60 秒真读，不参与推算；团队池不推算。
+- 展示缓存分档放宽到 2 小时 / 30 分钟 / 5 分钟，团队读数硬封 30 分钟；卡片追加「读数于 N 分钟前」。
+- 查询通道补上 429/403/503 冷却：90 秒起指数退避、20 分钟封顶、带抖动，冷却期内零出站；
+  失败 TTL 随退避递增。跨业务日首个查询按账号指纹错峰 0~600 秒。
+- `fetchModels` 接入同一条查询通道（限速、日志、冷却共用）；`fetchDailyLedger` 支持只取 1 页。
+- 卡片新增两个只读窗口：今日查询次数较昨日变化、上次对账时刻（纯本地统计）。
+- 判据：`node --test tests/*.test.mjs` 328 全绿。
 
 ## 0.5.8-fork.11 — 2026-12-22
 

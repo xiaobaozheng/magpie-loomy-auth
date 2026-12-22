@@ -1,17 +1,20 @@
-import { test } from "node:test"
+import { test, beforeEach } from "node:test"
 import assert from "node:assert/strict"
 import { createTeamModeController } from "../src/team-mode.mjs"
+import { clearIdentityCache } from "../src/identity.mjs"
+import { IDENTITY_WITH_TEAM_TTL_MS } from "../src/constants.mjs"
 import { LoomyAuthPlugin } from "../index.mjs"
+// 身份读数现在是跨用例共享的三态缓存（按账号指纹）；每个用例都从「宿主刚重启」开始。
+beforeEach(() => clearIdentityCache())
 const credential = (uid = "example-user") => ({ session: `session-${uid}`, uid })
 const json = (data) => new Response(JSON.stringify({ code: "000000", data }))
 
 function setup({ current = "team-example", teams = [{ teamId: "team-example", status: "active" }] } = {}) {
   let selected, failPost = false, ignorePost = false
   const calls = []
-  // 既有用例逐次调用 sync 断言网络行为，TTL 关闭；专门的 TTL 用例单独注入时钟。
+  // 既有用例逐次调用 sync 断言网络行为：身份缓存由 beforeEach 清空，等价于每次都是冷启动。
   const controller = createTeamModeController({
     readOption: () => selected ?? controller.options()[0]?.default,
-    syncTtlMs: 0,
   })
   const fetcher = async (url, init) => {
     const path = new URL(url).pathname
@@ -100,10 +103,14 @@ test("未加入团队或成员非 active 时隐藏，也不 POST", async () => {
 test("退出团队隐藏设置，查询失败保留已知成员状态", async () => {
   const s = setup()
   await s.controller.sync(credential(), s.fetcher)
+  // 身份还在 TTL 内 → 这次离线根本不会出站；要让「查询失败」真的发生，
+  // 必须先让身份结论过期（等价于宿主重启 / 手动刷新）。
+  clearIdentityCache()
   await assert.rejects(s.controller.sync(credential(), async () => { throw new Error("offline") }))
   assert.equal(s.controller.options().length, 1)
   s.current = ""
   s.teams = []
+  clearIdentityCache()
   await s.controller.sync(credential(), s.fetcher)
   assert.deepEqual(s.controller.options(), [])
 })
@@ -140,9 +147,11 @@ test("同账号并发刷新不重复切换；客户端自行切换会使额度�
   await Promise.all([s.controller.sync(credential(), s.fetcher), s.controller.sync(credential(), s.fetcher)])
   assert.equal(s.calls.filter(c => c.method === "POST").length, 1)
   const external = setup()
-  await external.controller.sync(credential(), external.fetcher)
+  await external.controller.sync(credential("ext"), external.fetcher)
   external.current = ""
-  assert.equal(await external.controller.sync(credential(), external.fetcher), true)
+  // 官方客户端改了身份：本地只能等身份 TTL 到期（或手动刷新）才发现。
+  clearIdentityCache()
+  assert.equal(await external.controller.sync(credential("ext"), external.fetcher), true)
 })
 test("多账号隔离团队目标", async () => {
   const s = setup()
@@ -157,14 +166,13 @@ test("多账号隔离团队目标", async () => {
   assert.equal(s.current, "other")
 })
 
-test("开关未变化时 TTL 内不再打 identity，到期后重新同步", async () => {
+test("开关未变化时身份 TTL 内不再打 identity，到期后重新同步", async () => {
   let now = 1_000_000
   let selected = true
   const calls = []
   const controller = createTeamModeController({
     readOption: () => selected,
     now: () => now,
-    syncTtlMs: 10 * 60_000,
   })
   const fetcher = async (url) => {
     const path = new URL(url).pathname
@@ -179,9 +187,14 @@ test("开关未变化时 TTL 内不再打 identity，到期后重新同步", asy
   await controller.sync(cred, fetcher)
   assert.equal(calls.length, 1, "TTL 内开关未变 => 跳过")
 
-  now += 10 * 60_000
+  // 有团队 → 24 小时档（不再是原来的 10 分钟同步窗口）。
+  now += IDENTITY_WITH_TEAM_TTL_MS - 1
   await controller.sync(cred, fetcher)
-  assert.equal(calls.length, 2, "TTL 到期重新同步")
+  assert.equal(calls.length, 1, "24 小时档内零请求")
+
+  now += 1
+  await controller.sync(cred, fetcher)
+  assert.equal(calls.length, 2, "身份 TTL 到期重新同步")
 })
 
 test("用户拨动开关时不受 TTL 限制，立刻联网下发", async () => {
@@ -192,7 +205,6 @@ test("用户拨动开关时不受 TTL 限制，立刻联网下发", async () => 
   const controller = createTeamModeController({
     readOption: () => selected,
     now: () => now,
-    syncTtlMs: 60 * 60_000,
   })
   const fetcher = async (url, init) => {
     const path = new URL(url).pathname
