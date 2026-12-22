@@ -41,7 +41,7 @@
 // ⇒ **一个空号若不画任何参与路由的窗口，就会以 used:0 的姿态排在前面。**
 //   这正是市场插件把蹬空的号顶到路由队首、白撞几百次的根因。
 
-import { BEIJING_UTC_OFFSET_MS, PROVIDER } from "./constants.mjs"
+import { BEIJING_UTC_OFFSET_MS, PROVIDER, USAGE_DISPLAY_READ_AGE_MIN_MS } from "./constants.mjs"
 
 /** 邀请双方各得的积分（客户端常量 `nb = 5e3`）。 */
 const INVITE_REWARD_POINTS = 5000
@@ -56,7 +56,11 @@ export const _pure = {
   parseCycle,
 
   dailyConsumedByCycle,
+  ledgerPointsForWindow,
   mergeQuotaReadings,
+
+  withReadAge,
+  queryBudgetWindows,
 
   credentialOf,
   maskPhone,
@@ -255,6 +259,51 @@ function dailyConsumedByCycle(list, cycleDate) {
     if (n > 0) sum += n
   }
   return sum
+}
+
+/**
+ * 区间 `[from, to]` 内 daily 扣分的**逐条精确值**（α_ledger 的样本源）。
+ *
+ * 与 `dailyConsumedByCycle` 同口径（debit + consumeSource=daily），区别只在
+ * 「要每一条」而不是「求和」：同一批 `pointsActual` 既算今日消耗，也算每次聊天
+ * 的扣分，不需要第二条判据。
+ *
+ * ⚠ 时间字段按候选名去认（`time` / `createTime` / `createdAt` / `occurTime`）——
+ *   上游到底叫什么没有实测记录（`docs/internals.md` 只记到 `modelName`），
+ *   所以认不出时间的行退到「业务日落在区间内」这一条判据上；连
+ *   `dailyCycleDate` 都没有的行直接丢掉 —— 落不进区间的样本宁可不要。
+ */
+function ledgerPointsForWindow(list, from, to) {
+  const fromCycle = beijingCycleDate(from)
+  const toCycle = beijingCycleDate(to)
+  const out = []
+  for (const row of Array.isArray(list) ? list : []) {
+    if (row?.direction !== "debit") continue
+    if (row?.consumeSource !== "daily") continue
+    const at = rowTimeOf(row)
+    if (at !== undefined) {
+      if (at < from || at > to) continue
+    } else {
+      const cycle = typeof row?.dailyCycleDate === "string" ? row.dailyCycleDate.trim() : ""
+      if (!cycle || cycle < fromCycle || cycle > toCycle) continue
+    }
+    const n = num(row?.pointsActual, 0)
+    if (n > 0) out.push(n)
+  }
+  return out
+}
+
+/** 流水行的时间戳（毫秒）；认不出回 undefined（调用方退到业务日判据）。 */
+function rowTimeOf(row) {
+  for (const key of ["time", "createTime", "createdAt", "occurTime"]) {
+    const raw = row?.[key]
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw
+    if (typeof raw === "string" && raw.trim() !== "") {
+      const parsed = Date.parse(raw)
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  return undefined
 }
 
 /**
@@ -917,4 +966,69 @@ function pickInviteCode(candidates, selfCode) {
   )
   if (!usable.length) return undefined
   return usable.sort((a, b) => a.usedCount - b.usedCount || a.code.localeCompare(b.code))[0]
+}
+
+// ════════════════════════════════════════════════════════════════════
+// ⑪ 卡片文案：读数年龄 + 请求预算自检
+// ════════════════════════════════════════════════════════════════════
+
+/**
+ * 给「今日积分」窗口追加「· 读数于 N 分钟前」（超过 10 分钟才写）。
+ *
+ * ⚠ 只改 `display`，**不碰** `used` / `amount` / `limit` —— 那三件套必须是
+ *   真值。R4 的估算只用于闸门决策，一旦流进展示，卡片就会对一个空号显示
+ *   「还剩 800 分」。
+ */
+function withReadAge(usage, now = Date.now()) {
+  const readAt = num(usage?._readAt, undefined)
+  if (readAt === undefined) return usage
+  const age = now - readAt
+  if (!Number.isFinite(age) || age < USAGE_DISPLAY_READ_AGE_MIN_MS) return usage
+  const minutes = Math.floor(age / 60_000)
+  const suffix = ` · 读数于 ${minutes} 分钟前`
+  const windows = Array.isArray(usage.windows) ? usage.windows : []
+  return {
+    ...usage,
+    windows: windows.map((w) =>
+      w?.name === "今日积分" && typeof w.display === "string"
+        ? { ...w, display: `${w.display}${suffix}` }
+        : w,
+    ),
+  }
+}
+
+/** 东八区 HH:MM（对账时刻按厂商业务日所在的时区写，和 `resetsAt` 同一口径）。 */
+function beijingClock(ms) {
+  const d = new Date(ms + BEIJING_UTC_OFFSET_MS)
+  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`
+}
+
+/**
+ * R6 · 请求预算自检的两个只读窗口（纯本地统计，**不发任何请求**）。
+ *
+ * 它们在 24 小时后回答两个验收问题：今天的查询数真的降下来了吗（`byDay` 对比
+ * 昨天），以及闸门的对账节奏是不是按预期在跑（上次对账时刻）。
+ *
+ * ⚠ `used: null` + `aside: true`：magpie 把它当纯文本行，不画额度环、不参与路由。
+ */
+function queryBudgetWindows({ today = 0, yesterday = 0, lastReconcileAt } = {}, now = Date.now()) {
+  const n = Math.max(0, Math.floor(num(today, 0)))
+  const y = Math.max(0, Math.floor(num(yesterday, 0)))
+  let counts = `今日 ${n} 次`
+  if (y > 0) {
+    const pct = Math.round(((n - y) / y) * 100)
+    const sign = pct > 0 ? "+" : "−"
+    counts += `（较昨日 ${sign}${Math.abs(pct)}%）`
+  }
+  const at = num(lastReconcileAt, undefined)
+  return [
+    { name: "额度查询", used: null, aside: true, display: counts, unit: "次" },
+    {
+      name: "上限对账",
+      used: null,
+      aside: true,
+      display: at === undefined ? "尚未对账" : `上次 ${beijingClock(at)}`,
+      unit: "次",
+    },
+  ]
 }

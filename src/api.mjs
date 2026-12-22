@@ -10,7 +10,7 @@
 import { _pure } from "./pure.mjs"
 import { secrets, traceId } from "./crypto.mjs"
 import { recordUsageRequest } from "./usage-request-log.mjs"
-import { createPacer, createRateBudget } from "./pacing.mjs"
+import { createCooldown, createPacer, createRateBudget } from "./pacing.mjs"
 import {
   APP_ID,
   AUTH_ERROR_CODES,
@@ -22,11 +22,14 @@ import {
   INTEGRATION_BASE,
   LEDGER_MAX_PAGES,
   LEDGER_PAGE_SIZE,
+  QUERY_COOLDOWN_BASE_MS,
+  QUERY_COOLDOWN_MAX_MS,
   REQUEST_TIMEOUT_MS,
   XFYUN_ACCOUNT_BASE,
 } from "./constants.mjs"
 
 const {
+  beijingCycleDate,
   businessCode,
   dailyConsumedByCycle,
   ensureSuccess,
@@ -94,23 +97,129 @@ export function shouldPaceQuery(fetcher) {
   return QUERY_PACING && fetcher === fetch
 }
 
+// ── 查询通道的限流冷却（429 / 403 / 503）────────────────────────────────
+//
+// 节奏器只能让「平峰的突发」不那么像脚本，挡不住「已经被风控盯上」这件事：
+// 一旦上游开始回 429，再按 60 秒轮询就是每 60 秒主动再撞一次，`clearUsageCache()`
+// 还会把它变成「立刻再撞一次」。上游的惩罚窗口实测长达几分钟到几十分钟，
+// 所以这里给查询通道补上和 `src/chat.mjs` 同构的冷却表：撞一次就按账号冻结，
+// 冷却期内**零出站**。
+//
+// 与聊天通道的区别只有一处：查询失败的调用方不需要"重试到成功"，它需要
+// **一个能落地的旧读数**。所以冷却期内的失败带上 `stale: true`，调用方据此
+// 复用上次成功的读数，而不是把界面刷成"查询失败"。
+//
+// ⚠ 冷却与节奏器的启用条件不同：节奏器只在真实 fetch 时启用（单测 stub 不该被
+//   900ms 拖慢），冷却是**语义**的一部分，stub 也要照做，否则单测测不到它。
+const QUERY_COOLDOWN = process.env.LOOMY_QUERY_COOLDOWN !== "0"
+const queryCooldown = createCooldown()
+// session → 连续被限流的次数。成功一次就清零，所以「偶尔撞一次」永远是 90 秒起。
+const queryThrottleStreak = new Map()
+
+/** 第 n 次连续限流的基准冷却：90s × 2^(n-1)，20 分钟封顶（未加抖动）。 */
+export function queryCooldownHoldMs(streak) {
+  const n = Math.max(1, Number(streak) || 1)
+  return Math.min(QUERY_COOLDOWN_MAX_MS, QUERY_COOLDOWN_BASE_MS * 2 ** (n - 1))
+}
+
+/**
+ * 实际冻结时长：基准值 × 全抖动 `random(0.5, 1.0)`。
+ *
+ * 为什么要抖动：多账号被同一个封禁动作带进冷却时，固定时长会让它们的
+ * 恢复时刻又对齐成同一秒 —— 把"齐发"从限流前搬到限流后，等于没修。
+ */
+export function queryCooldownMs(streak, { random = Math.random } = {}) {
+  const hold = queryCooldownHoldMs(streak)
+  return Math.round(hold * (0.5 + random() * 0.5))
+}
+
+/** 这个账号还要冷却多久（毫秒）；0 = 可以出站。卡片「限流中」也用它。 */
+export function queryCoolingFor(session) {
+  return QUERY_COOLDOWN ? queryCooldown.waitFor(String(session ?? "")) : 0
+}
+
+/** 连续限流次数（成功即清零）；单测用它断言退避有没有真的复位。 */
+export function queryThrottleCount(session) {
+  return queryThrottleStreak.get(String(session ?? "")) ?? 0
+}
+
+// ── 业务日滚过后的错峰 ────────────────────────────────────────────────
+//
+// 持久化缓存基本同一时刻过期 → 同 IP 挂着十来个号时，00:05 一到它们会在同一分钟内
+// 齐发首读，正是风控最认的"脚本"形状。给每个号一个**固定的**（指纹取模，不是
+// 每次随机）0~600 秒偏移：固定才能让"同一批号每天谁先谁后"保持稳定，
+// 随机则每天重新洗牌、仍有撞车概率。
+//
+// 只作用于**跨日后的首次读取**：正常轮询不加延迟（那会把每一次快照都拖慢），
+// 进程刚起来的那一次也不加（宿主重启后首屏不该多等 10 分钟）。
+const QUERY_DAY_STAGGER = process.env.LOOMY_QUERY_DAY_STAGGER !== "0"
+const DAY_STAGGER_SLOT_MS = 10 * 60_000
+const DAY_STAGGER_SLOTS = 600
+
+/** 账号指纹 % 600 秒：同一 session 恒定，只用于错峰，不含任何可还原信息。 */
+export function queryDayOffsetMs(session) {
+  // FNV-1a：只需要稳定分布，不需要密码学性质（结果不落盘、不外发）。
+  let h = 0x811c9dc5
+  for (const ch of String(session ?? "")) {
+    h ^= ch.codePointAt(0)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return (h % DAY_STAGGER_SLOTS) * (DAY_STAGGER_SLOT_MS / DAY_STAGGER_SLOTS)
+}
+
+/**
+ * 「跨日后首次读取」闸：返回这一次该等多久（毫秒），等过了才算。
+ *
+ * 只用业务日（东八区）判跨日，不关心具体时刻 —— 一次性推出 00:05 反而会和
+ * 上游滚业务日的时刻耦合。
+ */
+export function createCycleStagger({
+  now = Date.now,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  offsetMs = queryDayOffsetMs,
+} = {}) {
+  const seenDay = new Map()
+  return async function stagger(session) {
+    const key = String(session ?? "")
+    const day = beijingCycleDate(now())
+    const prev = seenDay.get(key)
+    // 先记账再等待：并发进来的第二个请求看到的是新日期，不会再等一次。
+    seenDay.set(key, day)
+    if (prev === undefined || prev === day) return 0
+    const wait = offsetMs(key)
+    if (wait > 0) await sleep(wait)
+    return wait
+  }
+}
+
+const cycleStagger = createCycleStagger()
+
 /**
  * 一次业务请求。
  *
  * ⚠ 上游有部分错误是 **HTTP 200 + 信封 `{code:"100002"}`**，
  *   所以「状态码 ok」不等于「成功」—— 一律交给 ensureSuccess 判业务码。
  */
-export async function tokenRequest(method, pathAndQuery, session, body, what, fetcher = fetch) {
-  const headers = { ...integrationHeaders(assertSession(session)), Accept: "application/json" }
+export async function tokenRequest(method, pathAndQuery, session, body, what, fetcher = fetch, { strictEnvelope = true } = {}) {
+  const key = assertSession(session)
+  const headers = { ...integrationHeaders(key), Accept: "application/json" }
   let payload
   if (body !== undefined) headers["Content-Type"] = "application/json"
   if (body !== undefined) payload = JSON.stringify(body)
+
+  // 冷却期内一个字节都不出站：这正是「撞 429 还继续打」的止血点。
+  // 抛出去的失败带 stale: true，调用方据此沿用上次成功读数（卡片写「限流中」）。
+  const cooling = queryCoolingFor(key)
+  if (cooling > 0) throw throttledError(what, `账号限流冷却中`, cooling)
 
   // 真正轮到自己出站时才记账：限速排队可能等几秒，提前记会让日志时间早于实际发送，
   // 统计窗口也会把「还在排队的」算成已发。仍然在 fetch 之前记，网络失败/超时也计入
   // （那些请求同样已发给上游，风控照样算一次）。缓存命中不会走到这里；写端点由
   // queryKindFor() 过滤掉。
   const send = async () => {
+    // 跨日后的第一次读取先等指纹偏移（只对 GET：写端点不该被拖到下一次业务日）。
+    // 放在记账之前 —— 记账时间必须是真实发送时间。
+    if (method === "GET" && QUERY_DAY_STAGGER) await cycleStagger(key)
     recordUsageRequest({ method, pathAndQuery, what })
     // 每次真正发送才创建超时 signal —— 若在排队前创建，等待时间会吃掉 20 秒预算。
     try {
@@ -125,7 +234,7 @@ export async function tokenRequest(method, pathAndQuery, session, body, what, fe
     }
   }
 
-  const paceKey = String(session)
+  const paceKey = key
   // 只有 fetch 本身的失败才归为网络错误；节奏器/预算桶的异常原样抛出，
   // 免得把编程错误伪装成「网络异常」掩盖问题。
   const res = shouldPaceQuery(fetcher)
@@ -139,11 +248,62 @@ export async function tokenRequest(method, pathAndQuery, session, body, what, fe
   if (!res.ok) {
     const message = json === null ? "" : businessMessage(json)
     if (json !== null && isAuthErrorCode(businessCode(json))) throw signInExpired(message || `${what}：登录已失效`)
+    // 429 / 403 / 503 都是「上游在拒绝这个账号的查询」，不是请求内容错了：
+    // 退避计数 +1、按账号冻结，并把失败标成 stale（这次没有可信的新读数）。
+    if (isThrottleStatus(res.status)) throw noteThrottle(paceKey, res.status, what, message)
     throw httpError(res.status, `${what}返回 HTTP ${res.status}${message ? `：${message}` : ""}`)
   }
   if (json === null) throw httpError(502, `${what}失败：响应不是 JSON`)
-  ensureSuccess(json, what)
+  // 鉴权失效码无论严格与否都要认出来 —— 它决定宿主要不要把这个号标成需重新登录。
+  if (!strictEnvelope) {
+    if (isAuthErrorCode(businessCode(json))) throw signInExpired(businessMessage(json) || `${what}：登录已失效`)
+  } else {
+    ensureSuccess(json, what)
+  }
+  // 一次完整成功就清零：退避按「连续被限流」计，不按历史累计。
+  queryThrottleStreak.delete(paceKey)
+  queryCooldown.clear(paceKey)
   return unwrap(json)
+}
+
+/** 会被上游当「限流」处理的 HTTP 状态码。403 在 Loomy 上同样是风控拒绝，不是权限问题。 */
+function isThrottleStatus(status) {
+  return status === 429 || status === 403 || status === 503
+}
+
+const THROTTLE_REASON = { 429: "被上游限流", 403: "被上游风控拒绝", 503: "上游暂不可用" }
+
+/**
+ * 记一次限流并冻结账号。
+ *
+ * ⚠ 对外状态码一律回 429 `rate_limited`：宿主按词表分支，403 会被当成鉴权失败
+ *   （既不退避也不换号），而这个错其实是「等一会儿就好的」。上游原状态码留在
+ *   `upstreamStatus` 里给人看，**不进文案** —— 宿主的目录回退逻辑会按文案里的
+ *   `401|403` 判定「登录失效」，把一次限流说成要重新登录就太误导了。
+ */
+function noteThrottle(key, upstreamStatus, what, message) {
+  const streak = (queryThrottleStreak.get(key) ?? 0) + 1
+  queryThrottleStreak.set(key, streak)
+  const hold = queryCooldownMs(streak)
+  queryCooldown.hold(key, hold)
+  const reason = `${THROTTLE_REASON[upstreamStatus] ?? "被上游限流"}${message ? `：${message}` : ""}`
+  return throttledError(what, reason, hold, upstreamStatus)
+}
+
+/**
+ * 冷却 / 限流失败。`stale: true` 是给调用方的契约：这次没有拿到新读数，
+ * 手上的旧读数仍然有效，别把它当「查询失败」清掉。
+ */
+function throttledError(what, reason, holdMs, upstreamStatus) {
+  const seconds = Math.max(1, Math.ceil(holdMs / 1000))
+  const error = Object.assign(new Error(`${what}：${reason}，${seconds} 秒内不再重试`), {
+    status: 429,
+    code: ERROR_CODES.rateLimited,
+    stale: true,
+    cooldownMs: Math.max(0, Math.round(holdMs)),
+  })
+  if (upstreamStatus !== undefined) error.upstreamStatus = upstreamStatus
+  return error
 }
 
 /** 信封形状在两版接口里出现过两种：`data` 与 `data.data`。都认。 */
@@ -268,15 +428,24 @@ export async function setCurrentTeam(session, teamId, fetcher = fetch) {
  * 翻页而非取一页：耗尽的号可能一天就烧掉几十上百条，只看第一页会把
  * 消耗**算少**，于是把已空的号误报成「还剩很多」—— 那是往反方向错。
  * 上限 LEDGER_MAX_PAGES 页；翻不满就如实标 partial 并放弃推导（宁缺毋谎）。
+ *
+ * `maxPages` 是给「只要一页」的调用方的：流水校准（α 的 p75）只需要最近 50 条，
+ * 为它翻 6 页等于一个号一次读数放 6 个 GET。传 1 时结论必然是 partial ——
+ * 那是对的，校准不读 `consumed`，只读 `rows`。
+ * ⚠ 返回里带 `rows`（原始流水行）：校准要用 `pointsActual`，再让调用方自己翻一遍
+ *   就是**又一次**请求。默认路径（maxPages = 6）的读者只有 `consumed/latestCycle`，
+ *   多一个字段不影响它们。
  */
-export async function fetchDailyLedger(session, cycleDate, fetcher = fetch) {
+export async function fetchDailyLedger(session, cycleDate, fetcher = fetch, { maxPages = LEDGER_MAX_PAGES } = {}) {
   const dateOf = (r) => (typeof r?.dailyCycleDate === "string" ? r.dailyCycleDate.trim() : "")
   // 只有 debit + daily 的扣分行才算「今天的消耗」，credit / permanent 行不参与停页判据。
   const isDailyDebit = (r) => r?.direction === "debit" && r?.consumeSource === "daily"
+  // 至少 1 页、不超过 6 页：传 0/负数/NaN 会让循环一次都不跑并返回一个假的 partial。
+  const pages = Math.min(LEDGER_MAX_PAGES, Math.max(1, Math.floor(Number(maxPages) || LEDGER_MAX_PAGES)))
   let rows = []
   let total = 0
   let complete = false
-  for (let page = 1; page <= LEDGER_MAX_PAGES; page++) {
+  for (let page = 1; page <= pages; page++) {
     const data = await tokenRequest(
       "GET",
       `/api/v1/points/records?pageNo=${page}&pageSize=${LEDGER_PAGE_SIZE}&recordType=all`,
@@ -340,11 +509,12 @@ export async function fetchDailyLedger(session, cycleDate, fetcher = fetch) {
           latestCycle: dateOf(newestDaily),
           today: false,
           emptyDay: true,
+          rows,
         }
       }
     }
   }
-  if (!complete) return { partial: true, consumed: 0, latestCycle: undefined }
+  if (!complete) return { partial: true, consumed: 0, latestCycle: undefined, rows }
 
   const consumed = dailyConsumedByCycle(rows, cycleDate)
   // 本业务日一条 daily 都没有：可能今天还没用过（消耗 0），也可能厂商改了字段。
@@ -356,7 +526,7 @@ export async function fetchDailyLedger(session, cycleDate, fetcher = fetch) {
     }
   }
   const latestCycle = cycles.size ? [...cycles].sort().at(-1) : undefined
-  return { partial: false, consumed, latestCycle, today: latestCycle === cycleDate }
+  return { partial: false, consumed, latestCycle, today: latestCycle === cycleDate, rows }
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -426,10 +596,22 @@ export async function claimDailyQuota(session, options = {}) {
 // 模型目录
 // ════════════════════════════════════════════════════════════════════
 
+/**
+ * 模型目录（`GET /api/v1/models`）。
+ *
+ * ⚠ 走 `tokenRequest` 而不是裸 fetch：模型目录是**同一个账号的另一条无节奏请求**。
+ *   以前它绕过了节奏器、预算桶、请求日志和限流冷却 —— 量虽小（目录有 10 分钟缓存），
+ *   但正好可以在别人都在冷却时单独把号再捅一次。接进来以后它与其它查询同权：
+ *   同一条会话串行、同一个令牌桶、撞 429 一样冻结账号。
+ *   `queryKindFor()` 不把模型目录算作「积分查询」，所以请求预算统计口径不变。
+ *
+ * ⚠ `strictEnvelope: false`：目录端点过去走的是只判 HTTP 状态的裸 GET，实测响应体
+ *   也不保证带信封 `code`。换成严格判业务码会把「没有 code」变成 502 —— 目录挂了，
+ *   整张模型表退回静态表。这里只拦「明确说登录失效」的那种。
+ */
 export async function fetchModels(session, fetcher = fetch) {
-  const json = await rawGet(`${INTEGRATION_BASE}/api/v1/models`, integrationHeaders(assertSession(session)), fetcher)
-  if (json === null || !json.ok) throw httpError(502, `模型目录查询失败${json?.message ? `：${json.message}` : ""}`)
-  const models = parseModels(json.body)
+  const data = await tokenRequest("GET", "/api/v1/models", session, undefined, "模型目录", fetcher, { strictEnvelope: false })
+  const models = parseModels(data)
   if (!models.length) throw httpError(502, "Loomy 模型目录为空或格式不认识")
   return models
 }
@@ -508,16 +690,6 @@ function pickMsgid(payload) {
     if (typeof v === "string" && v.trim()) return v.trim()
   }
   return ""
-}
-
-async function rawGet(url, headers, fetcher) {
-  try {
-    const res = await fetcher(url, { method: "GET", headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
-    const body = await res.json().catch(() => null)
-    return { ok: res.ok, status: res.status, body }
-  } catch {
-    return null
-  }
 }
 
 export { looksLikeInsufficientPoints, AUTH_ERROR_CODES, readNum2 as readNumOr }

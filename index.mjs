@@ -68,12 +68,22 @@ import {
   PROVIDER,
   PROVIDER_NAME,
   SESSION_TTL_MS,
-  USAGE_CACHE_TTL_MS,
+  USAGE_GATE_LOCK_MAX_AGE_MS,
   INTEGRATION_BASE,
 } from "./src/constants.mjs"
 import { claimDailyQuota, loginBySmsCode, fetchBalances, sendSmsCode, fetchOnboarding, claimAllTasks, bindInviteCode, fetchActivation, fetchInviteCodes } from "./src/api.mjs"
 import { staticModels, liveModels } from "./src/models.mjs"
-import { readUsage, publicUsage, quotaToRemember, clearUsageCache, gateMaxAgeMs, peekUsage } from "./src/usage.mjs"
+import {
+  readUsage,
+  publicUsage,
+  quotaToRemember,
+  clearUsageCache,
+  gateMaxAgeMs,
+  peekUsage,
+  noteUsageSpend,
+  noteInsufficientPoints,
+  lastReconcileAt,
+} from "./src/usage.mjs"
 import { chatFetch } from "./src/chat.mjs"
 import { createTeamModeController } from "./src/team-mode.mjs"
 import { startWechatLogin, openBrowser } from "./src/wx-login.mjs"
@@ -740,15 +750,17 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
             const fresh = await getAuth()
             let current = _pure.credentialOf(fresh) ?? credential
             try { current = await ensureSession(current, provider?.id ?? PROVIDER) } catch {}
-            // 额度闸按剩余量分档（见 src/usage.mjs 的 gateMaxAgeMs）：
-            // 剩余充足时容忍较旧的读数（省请求），剩余见底时每次现查（不推测）。
-            // 「锁住永久积分」开着时再收紧到最多 60 秒：分档最宽允许 10 分钟旧读数，
-            // 而在这 10 分钟里今日额度可能刚好耗尽 —— 那会让上游静默扣永久积分，
-            // 违背这个开关「绝不扣永久」的承诺。
+            // 额度闸走**推算**（见 src/usage.mjs 的 gateMaxAgeMs / predictedRemaining）：
+            // 底座是上次真读，按放行过的聊天数递减。真读只剩五种触发：估算越档、
+            // 上次真读超 2 小时、上游 400、业务日滚过、清缓存（手动刷新）——
+            // 见底的号因此不再「每条聊天前现查」。
+            // 「锁住永久积分」开着时**不推算**，仍按独立常量 60 秒真读：上游今日额度
+            // 用完后会静默扣永久积分，这一档必须真值，不能吃任何估算。
+            const lock = lockPermanent()
             const cachedUsage = peekUsage(current)
-            const gateTtl = lockPermanent()
-              ? Math.min(gateMaxAgeMs(cachedUsage), USAGE_CACHE_TTL_MS)
-              : gateMaxAgeMs(cachedUsage)
+            const gateTtl = lock
+              ? USAGE_GATE_LOCK_MAX_AGE_MS
+              : gateMaxAgeMs(cachedUsage, { session: current.session })
             const usageValue = await readUsage(current, { maxAgeMs: gateTtl })
               .catch(() => undefined)
             const call = (credential) => chatFetch({
@@ -757,13 +769,16 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
               credential,
               session: credential.session,
               usageValue,
-              lockPermanent: lockPermanent(),
+              lockPermanent: lock,
             })
             const response = await call(current)
+            noteChatOutcome(current.session, response)
             if (response.status !== 401) return response
             const renewed = await adoptDesktopSession(current, provider?.id ?? PROVIDER)
             if (!renewed) return response
-            return call({ ...current, session: renewed })
+            const retried = await call({ ...current, session: renewed })
+            noteChatOutcome(renewed, retried)
+            return retried
           },
         }
       },
@@ -794,9 +809,23 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         const patch = quotaToRemember(value, credential)
         if (patch) await remember(provider?.id ?? PROVIDER, auth, patch)
 
-        const usage = publicUsage(value)
-        const requestWindow = usageRequestWindow()
-        if (requestWindow) usage.windows = [...(usage.windows ?? []), requestWindow]
+        const now = Date.now()
+        // 「读数于 N 分钟前」只动 display，`used/amount/limit` 仍是这次读数的真值。
+        const usage = publicUsage(_pure.withReadAge(value, now))
+        const requestWindow = usageRequestWindow(now)
+        // R6 · 请求预算自检：两个只读窗口，纯本地统计，不发任何请求。
+        // 「额度查询」跟着请求日志开关走（日志关着就没有可读的数字）；
+        // 「上限对账」来自闸门推算的状态，与日志无关，总是画。
+        const byDay = usageRequestStats().byDay
+        const [queryWindow, reconcileWindow] = _pure.queryBudgetWindows({
+          today: byDay[_pure.beijingCycleDate(now)] ?? 0,
+          yesterday: byDay[_pure.beijingCycleDate(now - 86_400_000)] ?? 0,
+          lastReconcileAt: lastReconcileAt(credential.session, now),
+        }, now)
+        const budgetWindows = requestWindow
+          ? [requestWindow, queryWindow, reconcileWindow]
+          : [reconcileWindow]
+        usage.windows = [...(usage.windows ?? []), ...budgetWindows]
         // 新手任务：一次性可领的 1 万分，只做 aside 展示（不参与路由）。
         // 只有打开「自动领取一次性奖励」才拉这个端点：关闭时连展示都不查，
         // 关闭后一次性奖励相关的 GET 全部归零（领取引导仍可在 Loomy 客户端完成）。
@@ -875,6 +904,31 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       output.headers["x-loomy-session"] = String(input.sessionID).slice(0, 128)
     },
   }
+}
+
+/**
+ * 一次聊天**出站之后**记账（R4 的 α 靠它对账）。
+ *
+ * ⚠ 被本地闸拦下的请求（`chat.mjs` 回的 429）一个字节都没发出去，记进去等于
+ *   凭空把估算剩余往下推 —— 下一次闸门就会白对一次账，所以 429 / 401 都不记。
+ * ⚠ 上游回「积分余额不足」（HTTP 400）是估算被证伪的证据：打个标让下一次闸门
+ *   必须真读，而不是继续按估算放行。
+ */
+function noteChatOutcome(session, response) {
+  const status = Number(response?.status)
+  if (!Number.isFinite(status)) return
+  if (status === 429 || status === 401) return
+  if (status === 400 && typeof response.clone === "function") {
+    response.clone().text()
+      .then((text) => {
+        if (_pure.looksLikeInsufficientPoints(text)) noteInsufficientPoints(session)
+      })
+      .catch(() => {})
+  }
+  // 只有 2xx 算「真的花掉了」：4xx / 5xx 是上游拒了或没答完，一点积分都没扣，
+  // 记进去等于凭空把估算往下推，下一次闸门会白对一次账。
+  if (status < 200 || status >= 300) return
+  noteUsageSpend(session)
 }
 
 /** 从额度初始化响应里挑出要写回凭据的上限字段（拿不到就不写，不编造）。 */
