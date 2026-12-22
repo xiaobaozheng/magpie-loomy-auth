@@ -41,7 +41,8 @@ function personalStub({ daily = 3500, gated = false } = {}) {
   const fetcher = async (url) => {
     const path = new URL(String(url)).pathname
     calls.push(path)
-    if (path === "/api/v1/user/identity") return json({ currentTeamId: "" })
+    // 真实上游一定回 teams；缺它时身份不做缓存（「从未加入团队」无从判断）。
+    if (path === "/api/v1/user/identity") return json({ currentTeamId: "", teams: [] })
     if (path === "/api/v1/points/balance") {
       if (gated) await gate
       return json({ balance: 0, dailyBalance: daily, availableBalance: daily })
@@ -168,7 +169,8 @@ test("在途时清缓存：新调用不复用旧请求，旧结果也不回写",
   const fetcher = async (url) => {
     const path = new URL(String(url)).pathname
     calls.push(path)
-    if (path === "/api/v1/user/identity") return json({ currentTeamId: "" })
+    // 真实上游一定回 teams；缺它时身份不做缓存（「从未加入团队」无从判断）。
+    if (path === "/api/v1/user/identity") return json({ currentTeamId: "", teams: [] })
     balanceCalls += 1
     if (balanceCalls === 1) await slow
     return json({ balance: 0, dailyBalance: 3500, availableBalance: 3500 })

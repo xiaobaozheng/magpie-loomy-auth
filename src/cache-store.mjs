@@ -1,11 +1,12 @@
-// 额度 / 个人身份 / 团队模式的跨重启缓存。
+// 额度 / 身份 / 团队模式的跨重启缓存。
 //
 // 背景：这些缓存原来只在内存里，宿主一重启（更新插件、代理变化、崩溃重启）
 // 全部清零；Magpie 随即对每个账号重新拉 usage/models，一口气打出
 // identity + balance + records 的冷读风暴，也是上游风控最敏感的形态。
 //
 // 约定：
-//   ⚠ 只存**账号指纹**（sha256），绝不落盘 session / token；
+//   ⚠ 只存**账号指纹**（sha256），绝不落盘 session / token；身份分区连 teamId
+//     都不存，只有「团队数量 / 在不在团队 / 读数时间」；
 //   ⚠ 保留原始 at / until / syncedAt，读取方照旧按 TTL 和业务日校验，
 //     重启不会让过期读数「续命」；
 //   ⚠ 文件损坏 / 目录不可写时静默退回空缓存，缓存永远不能挡住登录或聊天；
@@ -16,13 +17,18 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import { PERSONAL_IDENTITY_TTL_MS } from "./constants.mjs"
+import {
+  IDENTITY_NO_TEAM_TTL_MS,
+  IDENTITY_TTL_OVERRIDE_MS,
+  IDENTITY_WITH_TEAM_TTL_MS,
+} from "./constants.mjs"
 
 const STORE_VERSION = 1
 // 严格拒绝晚于当前时间（含很小的未来偏移）的条目，防止坏钟让 TTL 续命。
 const CLOCK_SKEW_MS = 5 * 60_000
 // 磁盘上最多保留 24 小时的 usage / teamMode 条目（真实 TTL 最长为 30 分钟，
-// 这里只是防止坏钟或长时间不写导致文件无限增长）。
+// 这里只是防止坏钟或长时间不写导致文件无限增长）。identity 有自己的 7 天档，
+// 按 `identityTtlMs()` 单独淘汰，不受这条限制。
 const MAX_KEEP_MS = 24 * 60 * 60_000
 const LOCK_TIMEOUT_MS = 1_000
 const LOCK_STALE_MS = 10_000
@@ -48,7 +54,29 @@ function isPlainObject(value) {
 }
 
 function emptyStore() {
-  return { version: STORE_VERSION, usage: {}, personalIdentity: {}, teamMode: {} }
+  return { version: STORE_VERSION, usage: {}, identity: {}, teamMode: {} }
+}
+
+/**
+ * 身份读数的分档 TTL（判据见 `constants.mjs` 的 IDENTITY_*）：`teams` 为空才是
+ * 「从未加入团队」的终态，其余（在团队，或在个人但有可选团队）都可能被用户拨动。
+ */
+export function identityTtlMs(teamCount, inTeam) {
+  if (IDENTITY_TTL_OVERRIDE_MS !== undefined) return IDENTITY_TTL_OVERRIDE_MS
+  if (inTeam || (Number.isFinite(teamCount) && teamCount > 0)) return IDENTITY_WITH_TEAM_TTL_MS
+  return IDENTITY_NO_TEAM_TTL_MS
+}
+
+/**
+ * 身份摘要：`teamCount` 是 `teams` 的数量，`inTeam` 是「`currentTeamId` 是否为空」
+ * 的取反。**不存 teamId 与 session** —— 团队 id / 名字要么现查，要么由
+ * team-mode 自己的分区提供。
+ */
+function sanitizeIdentity(row) {
+  if (!isPlainObject(row) || !Number.isFinite(row.at)) return undefined
+  if (typeof row.inTeam !== "boolean") return undefined
+  if (row.teamCount !== null && !(Number.isInteger(row.teamCount) && row.teamCount >= 0)) return undefined
+  return { teamCount: row.teamCount, inTeam: row.inTeam, at: row.at }
 }
 
 function sanitizeTeamMode(row) {
@@ -83,11 +111,13 @@ export function readCacheStore({ path = cacheStorePath(), now = Date.now() } = {
       store.usage[key] = { at: row.at, value: row.value }
     }
 
-    for (const [key, row] of Object.entries(isPlainObject(parsed.personalIdentity) ? parsed.personalIdentity : {})) {
-      if (!isPlainObject(row) || !Number.isFinite(row.until) || row.until <= now) continue
-      // 不允许「远未来」时间戳把 12h 身份缓存变成永久有效。
-      if (row.until > now + PERSONAL_IDENTITY_TTL_MS + CLOCK_SKEW_MS) continue
-      store.personalIdentity[key] = { until: row.until }
+    for (const [key, row] of Object.entries(isPlainObject(parsed.identity) ? parsed.identity : {})) {
+      const clean = sanitizeIdentity(row)
+      if (!clean) continue
+      // 坏钟（条目时间在未来）不许把 TTL 往后推；小幅未来时间戳按它自己的 at 计龄。
+      if (clean.at > now + CLOCK_SKEW_MS) continue
+      if (now - clean.at >= identityTtlMs(clean.teamCount, clean.inTeam)) continue
+      store.identity[key] = clean
     }
 
     for (const [key, row] of Object.entries(isPlainObject(parsed.teamMode) ? parsed.teamMode : {})) {
@@ -107,9 +137,9 @@ function prune(store, now) {
   for (const [key, row] of Object.entries(store.usage)) {
     if (!row || now - row.at > MAX_KEEP_MS || row.at > now) delete store.usage[key]
   }
-  for (const [key, row] of Object.entries(store.personalIdentity)) {
-    if (!row || row.until <= now || row.until > now + PERSONAL_IDENTITY_TTL_MS + CLOCK_SKEW_MS) {
-      delete store.personalIdentity[key]
+  for (const [key, row] of Object.entries(store.identity)) {
+    if (!row || row.at > now + CLOCK_SKEW_MS || now - row.at >= identityTtlMs(row.teamCount, row.inTeam)) {
+      delete store.identity[key]
     }
   }
   for (const [key, row] of Object.entries(store.teamMode)) {
