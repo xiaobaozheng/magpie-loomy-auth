@@ -5,7 +5,13 @@ import assert from "node:assert/strict"
 import { LoomyAuthPlugin } from "../index.mjs"
 import { readUsage, publicUsage, quotaToRemember, exhausted, clearUsageCache } from "../src/usage.mjs"
 import { chatFetch } from "../src/chat.mjs"
-import { PERSONAL_IDENTITY_TTL_MS, USAGE_CACHE_TTL_LONG_MS, USAGE_CACHE_TTL_MID_MS } from "../src/constants.mjs"
+import {
+  PERSONAL_IDENTITY_TTL_MS,
+  USAGE_CACHE_TTL_LONG_MS,
+  USAGE_CACHE_TTL_MID_MS,
+  USAGE_CACHE_TTL_MS,
+  USAGE_CACHE_TTL_TEAM_MAX_MS,
+} from "../src/constants.mjs"
 
 const NOW = Date.parse("2026-11-23T10:00:00+08:00")
 const TODAY = "2026-11-23"
@@ -236,7 +242,7 @@ test("身份网络失败只缓存 5 秒，恢复后重新查团队，不静默�
   assert.equal(calls.length, 3)
 })
 
-test("剩余充足用长 TTL，到期后跟随服务端切换为个人模式", async () => {
+test("剩余充足用团队封顶 TTL，到期后跟随服务端切换为个人模式", async () => {
   let inTeam = true
   const { fetcher, calls } = stub({ "/api/v1/user/identity": () => json(inTeam ? identity : { currentTeamId: "" }) })
   const cred = credential()
@@ -244,9 +250,9 @@ test("剩余充足用长 TTL，到期后跟随服务端切换为个人模式", a
   inTeam = false
   assert.equal((await readUsage(cred, { now: NOW + 1000, fetcher })).plan, "团队 · 示例团队")
   assert.equal(calls.length, 2)
-  assert.equal((await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS - 1, fetcher })).plan, "团队 · 示例团队")
-  assert.equal(calls.length, 2, "团队每日剩余 36800，长 TTL 内不重查")
-  const personal = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_LONG_MS, fetcher })
+  assert.equal((await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_TEAM_MAX_MS - 1, fetcher })).plan, "团队 · 示例团队")
+  assert.equal(calls.length, 2, "团队每日剩余 36800，但团队读数硬封 30 分钟，不跟个人号的 2 小时档")
+  const personal = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_TEAM_MAX_MS, fetcher })
   assert.equal(personal.plan, "个人")
   assert.equal(personal.balance, "0 积分")
 })
@@ -274,7 +280,8 @@ test("宿主 usage 不附加个人新手任务窗口，也不把内部团队字�
   const plugin = await LoomyAuthPlugin({ client: {} })
   const value = await plugin.auth.usage(async () => ({ type: "oauth", access: "hook-team-test", accountId: "测试账号" }), { id: "loomy" })
   assert.equal(value.plan, "团队 · 示例团队")
-  assert.equal(value.windows.length, 2)
+  // 团队两条 + R6 的「上限对账」只读窗口（请求日志在测试里默认关，所以不画「额度查询」）
+  assert.deepEqual(value.windows.map((w) => w.name), ["团队每日额度", "团队剩余积分", "上限对账"])
   assert.equal("_team" in value, false)
   assert.equal("_quota" in value, false)
   assert.equal(calls.length, 2)
@@ -471,7 +478,8 @@ test("余额请求在途时清 usage 缓存，旧请求完成后不回填 60 秒
   })
   const cred = credential()
   assert.equal((await readUsage(cred, { now: NOW, fetcher })).balance, "1000 积分")
-  const slow = readUsage(cred, { now: NOW + 60_001, fetcher })
+  // 见底档的展示 TTL 从 60 秒放宽到 5 分钟，所以这里要越过该档才触发慢请求
+  const slow = readUsage(cred, { now: NOW + USAGE_CACHE_TTL_MS + 1, fetcher })
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(calls.length, 3)
 
@@ -479,7 +487,7 @@ test("余额请求在途时清 usage 缓存，旧请求完成后不回填 60 秒
   resolveSlowBalance(json({ balance: 2000, dailyBalance: 0, availableBalance: 2000 }))
   assert.equal((await slow).balance, "2000 积分")
 
-  const fresh = await readUsage(cred, { now: NOW + 60_002, fetcher })
+  const fresh = await readUsage(cred, { now: NOW + USAGE_CACHE_TTL_MS + 2, fetcher })
   assert.equal(fresh.plan, "个人")
   assert.equal(fresh.balance, "3000 积分")
   assert.deepEqual(calls.slice(3).map((c) => c.path), [
