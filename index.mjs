@@ -925,6 +925,9 @@ function noteChatOutcome(session, response) {
       })
       .catch(() => {})
   }
+  // 只有 2xx 算「真的花掉了」：4xx / 5xx 是上游拒了或没答完，一点积分都没扣，
+  // 记进去等于凭空把估算往下推，下一次闸门会白对一次账。
+  if (status < 200 || status >= 300) return
   noteUsageSpend(session)
 }
 
