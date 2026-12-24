@@ -1,9 +1,14 @@
 # 讯飞 Loomy · 原生供应商
 
+> [!WARNING]
+> **本仓库已暂停维护**，不再接收新功能与修复。
+> 请改用增强版：[xiaobaozheng/magpie-loomy-auth-plus](https://github.com/xiaobaozheng/magpie-loomy-auth-plus)
+> 安装：`magpie plugin add magpie-loomy-auth-plus` 或 `magpie plugin add github:xiaobaozheng/magpie-loomy-auth-plus`
+
 把讯飞 Loomy 的模型接进 magpie 的**原生 API Key 体验**：纯网络登录、逐头复刻官方聊天请求、
 不依赖官方客户端、不注入官方系统提示词。
 
-> 可从 npm 安装本 fork：`magpie plugin add @feise/magpie-loomy-auth`。
+> 原 npm 包：`@feise/magpie-loomy-auth`（已停止更新）。
 
 ## 它和公开版有什么区别
 
@@ -16,6 +21,8 @@
 | 请求头 | 官方 7 个追踪头 | 同左，逐头一致 |
 
 ## 安装
+
+> 本仓库已暂停维护，新安装请直接使用 [magpie-loomy-auth-plus](https://github.com/xiaobaozheng/magpie-loomy-auth-plus)。
 
 ```bash
 # 从 npm
